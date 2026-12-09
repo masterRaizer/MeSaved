@@ -294,6 +294,7 @@ pub fn parse_ipapi_co(v: &Value) -> Result<GeoInfo, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ExitClass;
     use serde_json::json;
 
     #[test]
@@ -323,6 +324,71 @@ mod tests {
         let g = validate(parse_ipapi_co(&v).unwrap()).unwrap();
         assert_eq!(g.locale, "pt-BR");
         assert_eq!(g.timezone, "America/Sao_Paulo");
+    }
+
+    #[test]
+    fn ip_api_network_fields_and_flags() {
+        let v = json!({"status":"success","query":"46.4.1.9","country":"Germany","countryCode":"DE","regionName":"Saxony","city":"Falkenstein",
+            "lat":50.47,"lon":12.37,"timezone":"Europe/Berlin","isp":"Hetzner Online GmbH","org":"Hetzner","as":"AS24940 Hetzner Online GmbH",
+            "asname":"HETZNER-AS","mobile":false,"proxy":false,"hosting":true});
+        let g = validate(parse_ipapi_com(&v).unwrap()).unwrap();
+        assert_eq!((g.isp.as_str(), g.org.as_str(), g.asn.as_str(), g.as_name.as_str()), ("Hetzner Online GmbH", "Hetzner", "AS24940", "HETZNER-AS"));
+        assert_eq!((g.hosting, g.proxy, g.mobile), (Some(true), Some(false), Some(false)));
+        assert_eq!(g.exit_class(), (ExitClass::Datacenter, false));
+        assert!(g.network_summary().contains("AS24940") && g.network_summary().contains("Datacenter"));
+    }
+
+    #[test]
+    fn ipwhois_connection_and_security_blocks() {
+        let v = json!({"ip":"85.1.2.3","success":true,"country":"Türkiye","country_code":"TR","city":"Istanbul","latitude":41.0,"longitude":28.9,
+            "timezone":{"id":"Europe/Istanbul"},"connection":{"asn":9121,"org":"Turk Telekomunikasyon A.S","isp":"Turk Telekom","domain":"turktelekom.com.tr"}});
+        let g = validate(parse_ipwhois(&v).unwrap()).unwrap();
+        assert_eq!((g.isp.as_str(), g.asn.as_str()), ("Turk Telekom", "AS9121"));
+        // Free ipwho.is answers carry no flags: unknown until enriched.
+        assert_eq!((g.hosting, g.proxy, g.mobile), (None, None, None));
+        assert_eq!(g.exit_class(), (ExitClass::Unknown, false));
+        // Paid plans add a `security` block.
+        let mut paid = v.clone();
+        paid["security"] = json!({"anonymous":false,"proxy":false,"vpn":true,"tor":false,"hosting":false});
+        let g = validate(parse_ipwhois(&paid).unwrap()).unwrap();
+        assert_eq!((g.hosting, g.proxy), (Some(false), Some(true)));
+        assert_eq!(g.exit_class().0, ExitClass::FlaggedProxy);
+    }
+
+    #[test]
+    fn classification_covers_all_badges() {
+        let base = GeoInfo { isp: "Turk Telekom".into(), ..Default::default() };
+        let with = |hosting, proxy, mobile| GeoInfo { hosting, proxy, mobile, ..base.clone() };
+        assert_eq!(with(Some(false), Some(false), Some(false)).exit_class(), (ExitClass::Residential, false));
+        assert_eq!(with(Some(false), Some(false), Some(true)).exit_class(), (ExitClass::Mobile, false));
+        assert_eq!(with(Some(true), Some(false), Some(false)).exit_class(), (ExitClass::Datacenter, false));
+        // A proxy flag outranks everything else.
+        assert_eq!(with(Some(true), Some(true), Some(true)).exit_class(), (ExitClass::FlaggedProxy, false));
+        assert_eq!(base.exit_class(), (ExitClass::Unknown, false));
+        // No flags, but a well-known hosting network: heuristic.
+        let dc = GeoInfo { isp: "DigitalOcean, LLC".into(), ..Default::default() };
+        assert_eq!(dc.exit_class(), (ExitClass::Datacenter, true));
+        assert!(dc.network_summary().contains("by ISP name"));
+        assert!(ExitClass::Datacenter.is_risky() && ExitClass::FlaggedProxy.is_risky());
+        assert!(!ExitClass::Residential.is_risky() && !ExitClass::Mobile.is_risky());
+    }
+
+    #[test]
+    fn asn_normalisation_and_merge() {
+        assert_eq!(normalize_asn(Some(&json!(15169))), ("AS15169".into(), String::new()));
+        assert_eq!(normalize_asn(Some(&json!("AS15169 Google LLC"))), ("AS15169".into(), "Google LLC".into()));
+        assert_eq!(normalize_asn(Some(&json!("as9121"))).0, "AS9121");
+        assert_eq!(normalize_asn(Some(&json!(""))).0, "");
+        assert_eq!(normalize_asn(None).0, "");
+        let mut a = GeoInfo { ip: "1.1.1.1".into(), isp: "Keep Me".into(), ..Default::default() };
+        let b = GeoInfo { isp: "Other".into(), org: "Org".into(), asn: "AS1".into(), hosting: Some(false), mobile: Some(true), ..Default::default() };
+        merge_network(&mut a, &b);
+        assert_eq!((a.isp.as_str(), a.org.as_str(), a.asn.as_str()), ("Keep Me", "Org", "AS1"));
+        assert_eq!((a.hosting, a.proxy, a.mobile), (Some(false), None, Some(true)));
+        // Old config files (no network fields) still load.
+        let old: GeoInfo = serde_json::from_value(json!({"ip":"1.2.3.4","country":"X","country_code":"XX","region":"","city":"","latitude":0.0,
+            "longitude":0.0,"timezone":"UTC","locale":"en-US","provider":"p","checked_at":1})).unwrap();
+        assert!(old.isp.is_empty() && old.hosting.is_none());
     }
 
     #[test]

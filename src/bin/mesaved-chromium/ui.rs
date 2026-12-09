@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2};
 
 use crate::browser::{self, BrowserInstall, DownloadProgress};
-use mesaved::config::{self, now_unix, AppConfig, ExtensionEntry, ExtensionSource, GeoInfo, Profile, ProxyConfig, ProxyKind};
+use mesaved::config::{self, now_unix, AppConfig, ExitClass, ExtensionEntry, ExtensionSource, GeoInfo, Location, Profile, ProxyConfig, ProxyKind};
 use crate::extensions;
 use mesaved::geoip::{self, Route};
 use mesaved::locale;
@@ -35,6 +35,8 @@ const EMERALD: Color32 = Color32::from_rgb(0x10, 0xb9, 0x81);
 const DANGER: Color32 = Color32::from_rgb(0xf8, 0x71, 0x71);
 const WARN: Color32 = Color32::from_rgb(0xfb, 0xbf, 0x24);
 const IDLE: Color32 = Color32::from_rgb(0x6b, 0x6b, 0x6b);
+/// Selected row in the location picker (Firefox VPN style violet).
+const PICK: Color32 = Color32::from_rgb(0x8f, 0x7a, 0xd6);
 
 // ---------------------------------------------------------------------------
 // Background jobs
@@ -68,6 +70,7 @@ impl<T: Send + 'static> Job<T> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Profiles,
+    Locations,
     Extensions,
     Browser,
     Logs,
@@ -100,6 +103,7 @@ enum Action {
     AskClear(String),
     OpenFolder(PathBuf),
     Goto(Page),
+    SetLocation(String, Location),
 }
 
 pub struct App {
@@ -124,6 +128,9 @@ pub struct App {
     confirm: Option<Confirm>,
     quit_confirmed: bool,
     logo: Option<egui::TextureHandle>,
+    pool_input: String,
+    pool_kind: ProxyKind,
+    pool_jobs: Vec<(String, Job<locations::CheckResult>)>,
 }
 
 pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
@@ -175,6 +182,9 @@ impl App {
             confirm: None,
             quit_confirmed: false,
             logo,
+            pool_input: String::new(),
+            pool_kind: ProxyKind::Http,
+            pool_jobs: Vec::new(),
         };
         app.rescan_browsers(&ctx);
         app
@@ -274,6 +284,29 @@ impl App {
                 self.test_results.insert(pid, r);
             }
         }
+        // Location pool checks.
+        let mut finished = Vec::new();
+        self.pool_jobs.retain(|(_, job)| match job.take() {
+            Some(r) => {
+                finished.push(r);
+                false
+            }
+            None => true,
+        });
+        if !finished.is_empty() {
+            for r in finished {
+                match r {
+                    Ok(res) => locations::apply(&mut self.cfg.proxy_pool, res),
+                    Err(e) => log::warn!("pool check task failed: {e}"),
+                }
+            }
+            self.mark_dirty();
+            if self.pool_jobs.is_empty() {
+                let ok = self.cfg.proxy_pool.iter().filter(|p| p.is_healthy()).count();
+                let n = locations::countries(&self.cfg.proxy_pool).len();
+                self.notify(format!("Location pool checked: {ok} working proxy(s) in {n} country(s)"), false);
+            }
+        }
         // Persist GeoIP results discovered during launches.
         let mut changed = false;
         for p in &mut self.cfg.profiles {
@@ -323,6 +356,32 @@ impl App {
             Action::AskClear(id) => self.confirm = Some(Confirm::ClearProfileData(id)),
             Action::OpenFolder(p) => open_path(&p),
             Action::Goto(page) => self.page = page,
+            Action::SetLocation(id, loc) => {
+                if let Some(p) = self.cfg.profile_mut(&id) {
+                    if p.location != loc {
+                        p.location = loc;
+                        self.test_results.remove(&id);
+                        self.mark_dirty();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Check one pool proxy (or all enabled ones) in the background.
+    fn check_pool(&mut self, only: Option<&str>, ctx: &egui::Context) {
+        let handle = self.rt.handle().clone();
+        let targets: Vec<(String, ProxyConfig)> = self
+            .cfg
+            .proxy_pool
+            .iter()
+            .filter(|p| only.map_or(p.enabled, |id| p.id == id))
+            .filter(|p| !self.pool_jobs.iter().any(|(id, _)| id == &p.id))
+            .filter_map(|p| p.proxy().ok().map(|px| (p.id.clone(), px)))
+            .collect();
+        for (id, px) in targets {
+            let job_id = id.clone();
+            self.pool_jobs.push((id, Job::spawn(&handle, ctx, async move { Ok(locations::check(job_id, px).await) })));
         }
     }
 
@@ -383,6 +442,7 @@ impl App {
         ui.add_space(10.0);
         for (page, icon, label) in [
             (Page::Profiles, "👤", "Profiles"),
+            (Page::Locations, "🌍", "Locations"),
             (Page::Extensions, "🔌", "Extensions"),
             (Page::Browser, "🌐", "Browser runtime"),
             (Page::Logs, "📜", "Logs"),
@@ -481,10 +541,11 @@ impl App {
                             status_dot(ui, dot);
                             ui.label(RichText::new(&p.name).strong().color(TEXT));
                         });
-                        let proxy = match p.proxy() {
-                            Ok(Some(px)) => px.display_redacted(),
-                            Ok(None) => "Direct connection".into(),
-                            Err(_) => "⚠ invalid proxy".into(),
+                        let proxy = match (&p.location, p.proxy()) {
+                            (Location::Custom, Ok(Some(px))) => px.display_redacted(),
+                            (Location::Custom, Ok(None)) => "Direct connection".into(),
+                            (Location::Custom, Err(_)) => "⚠ invalid proxy".into(),
+                            (loc, _) => format!("Location: {}", locations::describe(&self.cfg.proxy_pool, loc)),
                         };
                         ui.label(RichText::new(proxy).size(11.5).color(WEAK));
                         let region = match (&p.last_geo, p.auto_region) {
@@ -540,7 +601,31 @@ impl App {
             self.session_card(ui, &id, state.as_ref(), actions);
             ui.add_space(12.0);
 
-            // Proxy card
+            // Location card (Firefox-VPN-style picker over the proxy pool)
+            self.location_card(ui, idx, active, actions);
+            ui.add_space(12.0);
+
+            // Proxy card (only used by the "Custom proxy" location)
+            let custom = self.cfg.profiles[idx].location == Location::Custom;
+            if !custom {
+                card(ui, |ui| {
+                    section_title(ui, "Proxy", "Chosen automatically from the location pool at launch.");
+                    let label = locations::describe(&self.cfg.proxy_pool, &self.cfg.profiles[idx].location);
+                    let own = self.cfg.profiles[idx].proxy().unwrap_or(None);
+                    match locations::candidates(&self.cfg.proxy_pool, &self.cfg.profiles[idx].location, own) {
+                        Ok(c) => {
+                            ui.label(RichText::new(format!("✔ {label}: {}", c[0].label)).color(EMERALD));
+                            if c.len() > 1 {
+                                ui.label(RichText::new(format!("{} more proxy(s) as automatic failover", c.len() - 1)).size(11.5).color(WEAK));
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(format!("✖ {e}")).color(DANGER));
+                        }
+                    }
+                });
+            }
+            if custom {
             card(ui, |ui| {
                 section_title(ui, "Proxy", "Chromium connects to a private loopback relay; credentials never reach the browser.");
                 let p = &mut self.cfg.profiles[idx];
@@ -602,6 +687,7 @@ impl App {
                     }
                 });
             });
+            }
             ui.add_space(12.0);
 
             // Region card
@@ -611,6 +697,17 @@ impl App {
                 let test_result = self.test_results.get(&id).cloned();
                 let p = &mut self.cfg.profiles[idx];
                 if ui.add_enabled(!active, egui::Checkbox::new(&mut p.auto_region, "Auto-sync from proxy GeoIP (recommended)")).changed() {
+                    dirty = true;
+                }
+                if ui
+                    .add_enabled(!active, egui::Checkbox::new(&mut p.sync_workers, "Sync timezone in Web Workers"))
+                    .on_hover_text(
+                        "Starts Worker / SharedWorker scripts through a small bootstrap so background threads report the same timezone and \
+                         languages as the page. Sites whose Content-Security-Policy forbids blob: workers fall back to native workers \
+                         automatically; switch this off if a site's workers misbehave.",
+                    )
+                    .changed()
+                {
                     dirty = true;
                 }
                 ui.add_space(6.0);
@@ -745,6 +842,231 @@ impl App {
         if dirty {
             self.mark_dirty();
         }
+    }
+
+    /// Firefox-VPN-style location picker: Recommended, one row per country
+    /// reachable through the pool, or the profile's own proxy.
+    fn location_card(&self, ui: &mut egui::Ui, idx: usize, active: bool, actions: &mut Vec<Action>) {
+        let p = &self.cfg.profiles[idx];
+        let id = p.id.clone();
+        let countries = locations::countries(&self.cfg.proxy_pool);
+        let healthy = self.cfg.proxy_pool.iter().filter(|x| x.is_healthy()).count();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Location").size(15.0).strong().color(TEXT));
+                    ui.label(RichText::new("Choose where this profile's traffic exits. Region settings follow the exit automatically.").size(11.5).color(WEAK));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.link("Manage locations…").clicked() {
+                        actions.push(Action::Goto(Page::Locations));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let enabled = !active;
+            let best = self.cfg.proxy_pool.iter().filter(|x| x.is_healthy()).filter_map(|x| x.latency_ms).min();
+            let rec_sub = if healthy == 0 {
+                "Finds the fastest location — add proxies on the Locations page first".to_string()
+            } else {
+                "Finds the fastest location".to_string()
+            };
+            let rec_right = best.map(|ms| format!("{healthy} working · best {ms} ms")).unwrap_or_default();
+            if pick_row(ui, p.location == Location::Recommended, enabled, Some("⚡"), "Recommended", &rec_sub, &rec_right) {
+                actions.push(Action::SetLocation(id.clone(), Location::Recommended));
+            }
+            for c in &countries {
+                let selected = matches!(&p.location, Location::Country(code) if code.eq_ignore_ascii_case(&c.code));
+                let mut right = format!("{} prox{}", c.count, if c.count == 1 { "y" } else { "ies" });
+                if let Some(ms) = c.best_latency_ms {
+                    right.push_str(&format!(" · {ms} ms"));
+                }
+                if !c.has_clean {
+                    right.push_str(" · datacenter");
+                }
+                if pick_row(ui, selected, enabled, Some(&c.code), &c.name, "", &right) {
+                    actions.push(Action::SetLocation(id.clone(), Location::Country(c.code.clone())));
+                }
+            }
+            // A saved country that currently has no working proxy stays visible.
+            if let Location::Country(code) = &p.location {
+                if !countries.iter().any(|c| c.code.eq_ignore_ascii_case(code)) {
+                    pick_row(ui, true, false, Some(code), code, "No working proxy for this location right now — re-check the pool", "");
+                }
+            }
+            if let Location::Proxy(pid) = &p.location {
+                let label = locations::describe(&self.cfg.proxy_pool, &Location::Proxy(pid.clone()));
+                pick_row(ui, true, false, None, &label, "Pinned pool proxy", "");
+            }
+            let own = p.proxy().ok().flatten().map(|x| x.display_redacted()).unwrap_or_else(|| "direct connection".into());
+            if pick_row(ui, p.location == Location::Custom, enabled, None, "Custom proxy", "Use the proxy entered below for this profile only", &own) {
+                actions.push(Action::SetLocation(id.clone(), Location::Custom));
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ locations
+
+    fn page_locations(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.label(RichText::new("Locations").size(20.0).strong());
+        ui.label(
+            RichText::new("A shared pool of proxies, grouped by the country each one exits in. Profiles pick a country (or “Recommended”) instead of a single proxy.")
+                .color(WEAK),
+        );
+        ui.add_space(12.0);
+
+        // Add proxies
+        card(ui, |ui| {
+            section_title(ui, "Add proxies", "One per line: host:port · host:port:user:pass · user:pass@host:port · http:// · https:// · socks5:// URLs. Stored encrypted (DPAPI).");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.pool_input)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .font(TextStyle::Monospace)
+                    .hint_text("user:pass@203.0.113.10:50100\nsocks5://user:pass@203.0.113.10:50101"),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Scheme if omitted").color(WEAK));
+                for k in ProxyKind::ALL {
+                    if ui.radio(self.pool_kind == k, k.label()).clicked() {
+                        self.pool_kind = k;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(!self.pool_input.trim().is_empty(), egui::Button::new("➕  Add to pool & check")).clicked() {
+                        let (new, errors) = locations::parse_bulk(&self.pool_input, self.pool_kind);
+                        let existing: Vec<String> = self.cfg.proxy_pool.iter().map(|p| p.proxy_string()).collect();
+                        let mut added = 0;
+                        for p in new {
+                            if !existing.contains(&p.proxy_string()) {
+                                self.cfg.proxy_pool.push(p);
+                                added += 1;
+                            }
+                        }
+                        if errors.is_empty() {
+                            self.pool_input.clear();
+                            self.notify(format!("Added {added} proxy(s) — checking exit locations…"), false);
+                        } else {
+                            self.notify(format!("Added {added}; could not parse {}", errors.join("; ")), true);
+                        }
+                        self.mark_dirty();
+                        // Check everything that has never been checked.
+                        let fresh: Vec<String> = self.cfg.proxy_pool.iter().filter(|p| p.last_checked.is_none()).map(|p| p.id.clone()).collect();
+                        for id in fresh {
+                            self.check_pool(Some(&id), &ctx);
+                        }
+                    }
+                });
+            });
+        });
+        ui.add_space(12.0);
+
+        // Countries overview
+        let countries = locations::countries(&self.cfg.proxy_pool);
+        if !countries.is_empty() {
+            card(ui, |ui| {
+                section_title(ui, "Available locations", "");
+                ui.horizontal_wrapped(|ui| {
+                    for c in &countries {
+                        let ms = c.best_latency_ms.map(|m| format!(" · {m} ms")).unwrap_or_default();
+                        chip(ui, &format!("{}  {} ({}){ms}", c.code, c.name, c.count), if c.has_clean { EMERALD } else { WARN });
+                    }
+                });
+            });
+            ui.add_space(12.0);
+        }
+
+        // Pool
+        let mut remove: Option<String> = None;
+        let mut check: Option<Option<String>> = None;
+        let mut dirty = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Proxy pool").size(15.0).strong());
+                ui.label(RichText::new(format!("{} proxy(s)", self.cfg.proxy_pool.len())).color(WEAK));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let busy = !self.pool_jobs.is_empty();
+                    if ui.add_enabled(!busy && !self.cfg.proxy_pool.is_empty(), egui::Button::new("↻  Check all")).clicked() {
+                        check = Some(None);
+                    }
+                    if busy {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("checking {}…", self.pool_jobs.len())).color(WEAK));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if self.cfg.proxy_pool.is_empty() {
+                ui.label(RichText::new("No proxies yet. Paste some above; each one is tested through itself to find its exit country, ISP and latency.").color(WEAK));
+            }
+            let checking: Vec<String> = self.pool_jobs.iter().map(|(id, _)| id.clone()).collect();
+            for p in &mut self.cfg.proxy_pool {
+                let busy = checking.contains(&p.id);
+                Frame::NONE.fill(INPUT).corner_radius(8).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut p.enabled, "").on_hover_text("Use this proxy for Recommended / country locations").changed() {
+                            dirty = true;
+                        }
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                match (&p.last_geo, &p.last_error) {
+                                    (_, Some(_)) => chip(ui, "Unreachable", DANGER),
+                                    (Some(g), None) => {
+                                        let place = [g.city.as_str(), g.country.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+                                        ui.label(RichText::new(format!("{}  {place}", g.country_code)).strong());
+                                        let (c, label) = class_style(g);
+                                        chip(ui, &label, c);
+                                        if let Some(ms) = p.latency_ms {
+                                            ui.label(RichText::new(format!("{ms} ms")).color(if ms < 400 { EMERALD } else { WARN }));
+                                        }
+                                    }
+                                    (None, None) => chip(ui, if busy { "Checking…" } else { "Not checked" }, IDLE),
+                                }
+                                if busy {
+                                    ui.spinner();
+                                }
+                            });
+                            let mut detail = p.display();
+                            if let Some(g) = p.last_geo.as_ref().filter(|_| p.last_error.is_none()) {
+                                detail.push_str(&format!("  ·  exit {}", g.ip));
+                                let owner = network_owner(g);
+                                if !owner.is_empty() {
+                                    detail.push_str(&format!("  ·  {owner}"));
+                                }
+                                detail.push_str(&format!("  ·  {}", g.timezone));
+                            }
+                            ui.label(RichText::new(detail).size(11.5).color(WEAK));
+                            if let Some(e) = &p.last_error {
+                                ui.label(RichText::new(e).size(11.5).color(DANGER));
+                            }
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("🗑").on_hover_text("Remove from pool").clicked() {
+                                remove = Some(p.id.clone());
+                            }
+                            if ui.add_enabled(!busy, egui::Button::new("↻")).on_hover_text("Check this proxy").clicked() {
+                                check = Some(Some(p.id.clone()));
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(id) = remove {
+            self.cfg.proxy_pool.retain(|p| p.id != id);
+            dirty = true;
+        }
+        if dirty {
+            self.mark_dirty();
+        }
+        if let Some(target) = check {
+            self.check_pool(target.as_deref(), &ctx);
+        }
+        ui.add_space(20.0);
     }
 
     fn session_card(&self, ui: &mut egui::Ui, id: &str, state: Option<&SessionState>, actions: &mut Vec<Action>) {
@@ -1264,6 +1586,9 @@ impl eframe::App for App {
         egui::Panel::left("nav").exact_size(210.0).resizable(false).frame(Frame::NONE.fill(NAV_BG)).show(ui, |ui| self.nav(ui));
         egui::CentralPanel::default().frame(Frame::NONE.fill(BG).inner_margin(Margin::same(20))).show(ui, |ui| match self.page {
             Page::Profiles => self.page_profiles(ui),
+            Page::Locations => {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.page_locations(ui));
+            }
             Page::Extensions => {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.page_extensions(ui));
             }
@@ -1400,6 +1725,45 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
+/// One selectable row of the location picker. Returns true when clicked.
+fn pick_row(ui: &mut egui::Ui, selected: bool, enabled: bool, badge: Option<&str>, title: &str, subtitle: &str, right: &str) -> bool {
+    let h = if subtitle.is_empty() { 36.0 } else { 48.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), if enabled { Sense::click() } else { Sense::hover() });
+    let fill = if selected {
+        PICK.gamma_multiply(0.45)
+    } else if resp.hovered() && enabled {
+        CARD_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    let cy = rect.center().y;
+    let mut x = rect.left() + 12.0;
+    if selected {
+        painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, "✔", FontId::proportional(14.0), TEXT);
+    }
+    x += 26.0;
+    if let Some(b) = badge {
+        let br = egui::Rect::from_center_size(egui::pos2(x + 15.0, cy), Vec2::new(30.0, 19.0));
+        painter.rect_filled(br, CornerRadius::same(4), Color32::from_rgb(0x3d, 0x3d, 0x46));
+        painter.text(br.center(), egui::Align2::CENTER_CENTER, b, FontId::proportional(11.5), TEXT);
+        x += 40.0;
+    }
+    let dim = if enabled || selected { TEXT } else { WEAK };
+    if subtitle.is_empty() {
+        painter.text(egui::pos2(x, cy), egui::Align2::LEFT_CENTER, title, FontId::proportional(14.0), dim);
+    } else {
+        painter.text(egui::pos2(x, cy - 9.0), egui::Align2::LEFT_CENTER, title, FontId::proportional(14.0), dim);
+        painter.text(egui::pos2(x, cy + 9.0), egui::Align2::LEFT_CENTER, subtitle, FontId::proportional(11.5), if selected { TEXT } else { WEAK });
+    }
+    if !right.is_empty() {
+        painter.text(egui::pos2(rect.right() - 12.0, cy), egui::Align2::RIGHT_CENTER, right, FontId::proportional(12.0), if selected { TEXT } else { WEAK });
+    }
+    ui.add_space(2.0);
+    enabled && resp.clicked()
+}
+
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4.5, color);
@@ -1416,13 +1780,44 @@ fn phase_color(s: Option<&SessionState>) -> (Color32, String) {
     }
 }
 
+/// Colour + text of the exit-node classification badge.
+fn class_style(g: &GeoInfo) -> (Color32, String) {
+    let (class, heuristic) = g.exit_class();
+    let color = match class {
+        ExitClass::Residential => EMERALD,
+        ExitClass::Mobile => ACCENT,
+        ExitClass::Datacenter => WARN,
+        ExitClass::FlaggedProxy => DANGER,
+        ExitClass::Unknown => IDLE,
+    };
+    (color, if heuristic { format!("{} (by ISP name)", class.label()) } else { class.label().to_string() })
+}
+
+/// "Turk Telekom · AS9121" (ISP / org + ASN), empty when unknown.
+fn network_owner(g: &GeoInfo) -> String {
+    let who = if !g.isp.is_empty() { g.isp.as_str() } else if !g.org.is_empty() { g.org.as_str() } else { g.as_name.as_str() };
+    let mut parts: Vec<String> = Vec::new();
+    if !who.is_empty() {
+        parts.push(who.to_string());
+    }
+    if !g.org.is_empty() && g.org != who {
+        parts.push(g.org.clone());
+    }
+    if !g.asn.is_empty() {
+        parts.push(g.asn.clone());
+    }
+    parts.join(" · ")
+}
+
 fn geo_indicator(ui: &mut egui::Ui, testing: bool, test: Option<&Result<GeoInfo, String>>, known: Option<&GeoInfo>) {
+    let mut shown: Option<&GeoInfo> = None;
     let (color, lines): (Color32, Vec<String>) = if testing {
         (WARN, vec!["Checking exit IP through the proxy…".into()])
     } else if let Some(Err(e)) = test {
         (DANGER, vec!["Proxy check failed".into(), e.clone()])
     } else if let Some(g) = test.and_then(|r| r.as_ref().ok()).or(known) {
         let place = [g.city.as_str(), g.region.as_str(), g.country.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", ");
+        shown = Some(g);
         (
             EMERALD,
             vec![
@@ -1448,6 +1843,17 @@ fn geo_indicator(ui: &mut egui::Ui, testing: bool, test: Option<&Result<GeoInfo,
                         ui.label(RichText::new(l).strong().color(TEXT));
                     } else {
                         ui.label(RichText::new(l).size(12.0).color(WEAK));
+                    }
+                    // Exit-node diagnostics right under the IP line.
+                    if let (0, Some(g)) = (i, shown) {
+                        ui.horizontal(|ui| {
+                            let (c, label) = class_style(g);
+                            chip(ui, &label, c);
+                            let owner = network_owner(g);
+                            if !owner.is_empty() {
+                                ui.label(RichText::new(owner).size(12.0).color(TEXT));
+                            }
+                        });
                     }
                 }
             });

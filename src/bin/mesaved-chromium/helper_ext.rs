@@ -188,6 +188,21 @@ mod tests {
     }
 
     #[test]
+    fn inject_carries_shim_languages_and_worker_toggle() {
+        let on = inject_script(&cfg());
+        assert!(!on.contains(SHIM_MARKER), "shim placeholder left in the script");
+        assert!(on.contains("function mesavedEnv(CFG, BOOT)"));
+        assert!(on.contains(r#""languages":["tr-TR","tr","en-US","en"]"#));
+        assert!(on.contains(r#""workers":true"#));
+        // The worker bootstrap and its CSP fallback are part of the shim.
+        for needle in ["importScripts(", "SharedWorker", "securitypolicyviolation", "__mesavedAlive"] {
+            assert!(on.contains(needle), "missing {needle}");
+        }
+        let off = inject_script(&cfg().with_workers(false));
+        assert!(off.contains(r#""workers":false"#));
+    }
+
+    #[test]
     fn inject_escapes_markup() {
         let mut c = cfg();
         c.locale = "</script><x>".into();
