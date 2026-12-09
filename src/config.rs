@@ -444,6 +444,7 @@ fn percent_encode(s: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GeoInfo {
     pub ip: String,
     pub country: String,
@@ -457,6 +458,101 @@ pub struct GeoInfo {
     pub locale: String,
     pub provider: String,
     pub checked_at: u64,
+    /// Internet service provider of the exit IP (e.g. "Turk Telekom").
+    pub isp: String,
+    /// Organisation the IP block is registered to.
+    pub org: String,
+    /// Autonomous system, normalised to `AS<number>` (e.g. "AS9121").
+    pub asn: String,
+    /// Name of the autonomous system, when the provider reports it.
+    pub as_name: String,
+    /// Provider flags (`None` = provider did not say).
+    pub hosting: Option<bool>,
+    pub proxy: Option<bool>,
+    pub mobile: Option<bool>,
+}
+
+/// How regional storefronts are likely to classify a proxy's exit IP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitClass {
+    /// Provider flags say: not hosting, not proxy, not mobile.
+    Residential,
+    /// Cellular carrier IP.
+    Mobile,
+    /// Hosting / datacenter range (flagged by the provider or by ISP name).
+    Datacenter,
+    /// Known proxy / VPN / Tor exit.
+    FlaggedProxy,
+    /// No flags available.
+    Unknown,
+}
+
+impl ExitClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExitClass::Residential => "Clean · Residential",
+            ExitClass::Mobile => "Mobile",
+            ExitClass::Datacenter => "Datacenter",
+            ExitClass::FlaggedProxy => "Flagged proxy / VPN",
+            ExitClass::Unknown => "Unclassified",
+        }
+    }
+
+    /// Whether storefronts commonly treat this class with extra suspicion.
+    pub fn is_risky(self) -> bool {
+        matches!(self, ExitClass::Datacenter | ExitClass::FlaggedProxy)
+    }
+}
+
+/// Well-known hosting / cloud networks, used only when the provider returned
+/// no `hosting` flag.
+const DATACENTER_HINTS: &[&str] = &[
+    "hosting", "datacenter", "data center", "data-center", "colocation", "cloud", "server", "vps", "dedicated",
+    "amazon", "aws", "google llc", "microsoft", "azure", "digitalocean", "ovh", "hetzner", "linode", "akamai", "vultr",
+    "choopa", "leaseweb", "m247", "contabo", "scaleway", "online s.a.s", "oracle", "alibaba", "tencent", "cloudflare",
+    "fastly", "datacamp", "cdn77", "hostinger", "ionos", "kamatera", "upcloud", "psychz", "quadranet", "zenlayer",
+];
+
+impl GeoInfo {
+    /// Exit-node classification from provider flags, falling back to an
+    /// ISP-name heuristic. The second value is true when it is a heuristic.
+    pub fn exit_class(&self) -> (ExitClass, bool) {
+        if self.proxy == Some(true) {
+            return (ExitClass::FlaggedProxy, false);
+        }
+        if self.hosting == Some(true) {
+            return (ExitClass::Datacenter, false);
+        }
+        if self.mobile == Some(true) {
+            return (ExitClass::Mobile, false);
+        }
+        if self.hosting == Some(false) {
+            return (ExitClass::Residential, false);
+        }
+        let names = format!("{} {} {}", self.isp, self.org, self.as_name).to_ascii_lowercase();
+        if DATACENTER_HINTS.iter().any(|h| names.contains(h)) {
+            return (ExitClass::Datacenter, true);
+        }
+        (ExitClass::Unknown, false)
+    }
+
+    /// "Turk Telekom · AS9121 · Clean · Residential" style one-liner.
+    pub fn network_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let who = if !self.isp.is_empty() { &self.isp } else { &self.org };
+        if !who.is_empty() {
+            parts.push(who.clone());
+        }
+        if !self.org.is_empty() && self.org != *who {
+            parts.push(format!("org {}", self.org));
+        }
+        if !self.asn.is_empty() {
+            parts.push(self.asn.clone());
+        }
+        let (class, heuristic) = self.exit_class();
+        parts.push(if heuristic { format!("{} (by ISP name)", class.label()) } else { class.label().to_string() });
+        parts.join(" · ")
+    }
 }
 
 impl GeoInfo {
@@ -512,6 +608,88 @@ pub struct Profile {
     pub last_geo: Option<GeoInfo>,
     pub created_at: u64,
     pub last_launched_at: Option<u64>,
+    /// Where the profile's traffic exits: its own proxy, or one picked from
+    /// the location pool.
+    pub location: Location,
+    /// Apply the timezone / language shim inside Web Workers and
+    /// SharedWorkers too (turn off for sites with a strict `worker-src` CSP).
+    pub sync_workers: bool,
+}
+
+/// Firefox-VPN-style location choice for a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Location {
+    /// Use the proxy typed into the profile (or a direct connection).
+    #[default]
+    Custom,
+    /// Fastest working proxy in the pool (clean exits preferred).
+    Recommended,
+    /// Fastest working pool proxy whose exit is in this ISO country code.
+    Country(String),
+}
+
+/// One proxy in the shared location pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolProxy {
+    pub id: String,
+    /// Optional user label (e.g. provider name).
+    pub label: String,
+    /// Proxy string, protected at rest like profile proxies.
+    pub proxy_protected: String,
+    pub default_kind: ProxyKind,
+    pub enabled: bool,
+    pub last_geo: Option<GeoInfo>,
+    /// Time to open a tunnel through the proxy at the last check.
+    pub latency_ms: Option<u32>,
+    pub last_error: Option<String>,
+    pub last_checked: Option<u64>,
+}
+
+impl Default for PoolProxy {
+    fn default() -> Self {
+        PoolProxy {
+            id: new_id(),
+            label: String::new(),
+            proxy_protected: String::new(),
+            default_kind: ProxyKind::Http,
+            enabled: true,
+            last_geo: None,
+            latency_ms: None,
+            last_error: None,
+            last_checked: None,
+        }
+    }
+}
+
+impl PoolProxy {
+    pub fn new(raw: &str, default_kind: ProxyKind) -> Result<Self, ProxyParseError> {
+        ProxyConfig::parse(raw, default_kind)?;
+        Ok(PoolProxy { proxy_protected: crate::secret::protect(raw.trim()), default_kind, ..Default::default() })
+    }
+
+    pub fn proxy_string(&self) -> String {
+        crate::secret::unprotect(&self.proxy_protected).unwrap_or_default()
+    }
+
+    pub fn proxy(&self) -> Result<ProxyConfig, ProxyParseError> {
+        ProxyConfig::parse(&self.proxy_string(), self.default_kind)
+    }
+
+    /// Checked successfully and not failing since.
+    pub fn is_healthy(&self) -> bool {
+        self.enabled && self.last_geo.is_some() && self.last_error.is_none()
+    }
+
+    pub fn display(&self) -> String {
+        let px = self.proxy().map(|p| p.display_redacted()).unwrap_or_else(|_| "invalid proxy".into());
+        if self.label.is_empty() {
+            px
+        } else {
+            format!("{} ({px})", self.label)
+        }
+    }
 }
 
 impl Default for Profile {
@@ -529,6 +707,8 @@ impl Default for Profile {
             last_geo: None,
             created_at: now_unix(),
             last_launched_at: None,
+            location: Location::Custom,
+            sync_workers: true,
         }
     }
 }
@@ -595,6 +775,8 @@ pub struct AppConfig {
     pub version: u32,
     pub profiles: Vec<Profile>,
     pub extensions: Vec<ExtensionEntry>,
+    /// Shared proxy pool behind the location picker.
+    pub proxy_pool: Vec<PoolProxy>,
     pub settings: Settings,
 }
 
@@ -604,6 +786,7 @@ impl Default for AppConfig {
             version: 1,
             profiles: vec![Profile::new("Default profile")],
             extensions: Vec::new(),
+            proxy_pool: Vec::new(),
             settings: Settings { browser_path: None, close_browsers_on_exit: true },
         }
     }

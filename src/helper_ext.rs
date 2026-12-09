@@ -36,7 +36,11 @@ pub struct GeoPoint {
 pub struct HelperConfig {
     pub timezone: String,
     pub locale: String,
+    /// `navigator.languages` (same list as `--accept-lang`).
+    pub languages: Vec<String>,
     pub geolocation: Option<GeoPoint>,
+    /// Bootstrap Web Workers / SharedWorkers with the same shim.
+    pub workers: bool,
 }
 
 impl HelperConfig {
@@ -46,7 +50,13 @@ impl HelperConfig {
             longitude: r.longitude,
             accuracy: if r.accuracy.is_finite() && r.accuracy > 0.0 { r.accuracy } else { 50.0 },
         });
-        HelperConfig { timezone: r.timezone.clone(), locale: r.locale.clone(), geolocation: geo }
+        let languages = crate::locale::accept_languages(&r.locale).split(',').map(str::to_string).filter(|l| !l.is_empty()).collect();
+        HelperConfig { timezone: r.timezone.clone(), locale: r.locale.clone(), languages, geolocation: geo, workers: true }
+    }
+
+    pub fn with_workers(mut self, on: bool) -> Self {
+        self.workers = on;
+        self
     }
 }
 

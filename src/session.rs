@@ -11,6 +11,7 @@ use crate::browser::{self, BrowserInstall, LaunchSpec};
 use crate::config::{GeoInfo, Profile, RegionSettings};
 use crate::geoip::{self, Route};
 use crate::helper_ext::{self, HelperConfig};
+use crate::locations::Candidate;
 use crate::proxy::{Bridge, BridgeStats};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +63,8 @@ impl SessionState {
 
 pub struct LaunchRequest {
     pub profile: Profile,
+    /// Proxies to try in order (from [`crate::locations::candidates`]).
+    pub candidates: Vec<Candidate>,
     pub browser: BrowserInstall,
     /// Library extensions enabled for the profile (helper is added automatically).
     pub extension_dirs: Vec<PathBuf>,
@@ -148,41 +151,82 @@ impl SessionManager {
         let p = &req.profile;
         let stage = |msg: &str| self.update(&id, |s| s.phase = Phase::Starting(msg.to_string()));
 
-        let proxy = p.proxy().map_err(|e| format!("Invalid proxy: {e}"))?;
-        let bridge = match &proxy {
-            Some(up) => {
-                stage("Starting local proxy relay…");
-                let b = Bridge::start(Some(up.clone())).await.map_err(|e| format!("Cannot start proxy relay: {e}"))?;
-                Some(b)
-            }
-            None => None,
-        };
-        let upstream = bridge.as_ref().map(|b| b.upstream_label().to_string()).unwrap_or_else(|| "direct (no proxy)".into());
-        self.update(&id, |s| {
-            s.relay = bridge.as_ref().map(Bridge::addr);
-            s.upstream = upstream.clone();
-            s.stats = bridge.as_ref().map(|b| b.stats.clone());
-        });
-
+        if req.candidates.is_empty() {
+            return Err("No proxy to use for this location.".into());
+        }
         let mut warnings = Vec::new();
-        let route = bridge.as_ref().map(|b| Route::Relay(b.addr())).unwrap_or(Route::Direct);
-        let geo = if proxy.is_some() || p.auto_region {
-            stage("Detecting exit region via GeoIP (through the proxy)…");
+        let total = req.candidates.len();
+        let mut chosen = None;
+        let mut failures = Vec::new();
+        for (n, cand) in req.candidates.iter().enumerate() {
+            let attempt = if total > 1 { format!(" ({}/{total})", n + 1) } else { String::new() };
+            let bridge = match &cand.proxy {
+                Some(up) => {
+                    stage(&format!("Starting local proxy relay{attempt}…"));
+                    Some(Bridge::start(Some(up.clone())).await.map_err(|e| format!("Cannot start proxy relay: {e}"))?)
+                }
+                None => None,
+            };
+            let upstream = match &bridge {
+                Some(b) if total > 1 || cand.expected_country.is_some() => format!("{} [{}]", b.upstream_label(), cand.label),
+                Some(b) => b.upstream_label().to_string(),
+                None => "direct (no proxy)".into(),
+            };
+            self.update(&id, |s| {
+                s.relay = bridge.as_ref().map(Bridge::addr);
+                s.upstream = upstream.clone();
+                s.stats = bridge.as_ref().map(|b| b.stats.clone());
+            });
+            let route = bridge.as_ref().map(|b| Route::Relay(b.addr())).unwrap_or(Route::Direct);
+            if cand.proxy.is_none() && !p.auto_region {
+                chosen = Some((bridge, None, cand));
+                break;
+            }
+            stage(&format!("Detecting exit region via GeoIP (through the proxy){attempt}…"));
             match geoip::lookup(&route).await {
-                Ok(g) => Some(g),
-                Err(e) if proxy.is_some() => {
-                    return Err(format!(
-                        "Proxy check failed, browser not started (prevents leaking your real network). {e}"
-                    ))
+                Ok(g) => {
+                    chosen = Some((bridge, Some(g), cand));
+                    break;
+                }
+                Err(e) if cand.proxy.is_some() => {
+                    log::warn!("candidate {} failed: {e}", cand.label);
+                    failures.push(format!("{}: {e}", cand.label));
                 }
                 Err(e) => {
                     warnings.push(format!("GeoIP lookup failed, using manual region: {e}"));
-                    None
+                    chosen = Some((bridge, None, cand));
+                    break;
                 }
             }
-        } else {
-            None
+        }
+        let Some((bridge, geo, cand)) = chosen else {
+            return Err(format!(
+                "Proxy check failed, browser not started (prevents leaking your real network). {}",
+                failures.join(" | ")
+            ));
         };
+        if !failures.is_empty() {
+            warnings.push(format!("Skipped {} unreachable proxy(s) before connecting.", failures.len()));
+        }
+        if let (Some(g), Some(want)) = (&geo, &cand.expected_country) {
+            if !g.country_code.eq_ignore_ascii_case(want) {
+                warnings.push(format!(
+                    "Exit moved to {} ({}) since the last pool check (expected {want}); region follows the actual exit.",
+                    g.country, g.country_code
+                ));
+            }
+        }
+        if let Some(g) = &geo {
+            let (class, heuristic) = g.exit_class();
+            if class.is_risky() {
+                warnings.push(format!(
+                    "Exit node looks like {}{}: {}. Storefronts may show captchas or block checkout.",
+                    class.label(),
+                    if heuristic { " (by ISP name)" } else { "" },
+                    g.network_summary()
+                ));
+            }
+        }
         let region = match (&geo, p.auto_region) {
             (Some(g), true) => region_from_geo(g),
             _ => p.manual_region.clone(),
@@ -196,7 +240,7 @@ impl SessionManager {
         let udd = p.user_data_dir();
         std::fs::create_dir_all(&udd).map_err(|e| format!("Cannot create profile folder: {e}"))?;
         let helper_dir = udd.join("MeSavedHelper");
-        let hcfg = HelperConfig::from_region(&region);
+        let hcfg = HelperConfig::from_region(&region).with_workers(p.sync_workers);
         helper_ext::write(&helper_dir, &hcfg).map_err(|e| format!("Cannot write helper extension: {e}"))?;
         browser::prepare_profile(&udd, &p.name, &region, hcfg.geolocation.is_some()).map_err(|e| format!("Cannot prepare profile: {e}"))?;
 
@@ -231,7 +275,7 @@ impl SessionManager {
             s.started_at = Some(Instant::now());
             s.warnings = warnings.clone();
         });
-        log::info!("profile '{}' running (pid {pid}, {}, tz {}, locale {})", p.name, upstream, region.timezone, region.locale);
+        log::info!("profile '{}' running (pid {pid}, {}, tz {}, locale {})", p.name, cand.label, region.timezone, region.locale);
 
         let started = Instant::now();
         let status = tokio::task::spawn_blocking(move || child.wait()).await.map_err(|e| e.to_string())?;

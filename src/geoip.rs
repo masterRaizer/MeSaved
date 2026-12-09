@@ -5,6 +5,11 @@
 //! `http(s)://` with Basic auth) or via the local relay — the exact path the
 //! browser will use. Providers are tried in order: `ipwho.is`, then
 //! `ip-api.com`, then `ipapi.co`.
+//!
+//! Besides the location, the exit node's network is captured (ISP, org, ASN
+//! and hosting / proxy / mobile flags) so testers can see how storefronts are
+//! likely to classify the IP. When the answering provider has no such flags,
+//! `ip-api.com` is asked for them in a second request (same route).
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -38,6 +43,9 @@ impl Route {
 /// Browser-like UA so GeoIP providers answer the same way they would to Chromium.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const IP_API_URL: &str =
+    "http://ip-api.com/json/?fields=status,message,query,country,countryCode,regionName,city,lat,lon,timezone,isp,org,as,asname,mobile,proxy,hosting";
+
 struct Provider {
     name: &'static str,
     url: &'static str,
@@ -48,7 +56,7 @@ const PROVIDERS: [Provider; 3] = [
     Provider { name: "ipwho.is", url: "https://ipwho.is/", parse: parse_ipwhois },
     Provider {
         name: "ip-api.com",
-        url: "http://ip-api.com/json/?fields=status,message,country,countryCode,regionName,city,lat,lon,timezone,query",
+        url: IP_API_URL,
         parse: parse_ipapi_com,
     },
     Provider { name: "ipapi.co", url: "https://ipapi.co/json/", parse: parse_ipapi_co },
@@ -84,7 +92,10 @@ pub async fn lookup(route: &Route) -> Result<GeoInfo, String> {
             Ok(mut info) => {
                 info.provider = p.name.to_string();
                 info.checked_at = now_unix();
-                log::info!("GeoIP via {} ({}): {}", p.name, route.describe(), info.summary());
+                if p.name != "ip-api.com" && !has_flags(&info) {
+                    enrich(&client, &mut info).await;
+                }
+                log::info!("GeoIP via {} ({}): {} · {}", info.provider, route.describe(), info.summary(), info.network_summary());
                 return Ok(info);
             }
             Err(e) => {
@@ -105,6 +116,42 @@ async fn fetch(client: &reqwest::Client, p: &Provider) -> Result<GeoInfo, String
     }
     let info = (p.parse)(&v)?;
     validate(info)
+}
+
+fn has_flags(g: &GeoInfo) -> bool {
+    g.hosting.is_some() || g.proxy.is_some() || g.mobile.is_some()
+}
+
+/// Fill missing network metadata from ip-api.com (best effort; never fails
+/// the lookup). Ignored when the exit IP changed between the two requests,
+/// as happens with rotating proxies.
+async fn enrich(client: &reqwest::Client, info: &mut GeoInfo) {
+    let extra = async {
+        let resp = client.get(IP_API_URL).header("Accept", "application/json").send().await.map_err(describe_reqwest)?;
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        parse_ipapi_com(&v)
+    }
+    .await;
+    match extra {
+        Ok(x) if x.ip == info.ip => {
+            merge_network(info, &x);
+            info.provider = format!("{} + ip-api.com", info.provider);
+        }
+        Ok(x) => log::info!("network flags skipped: exit IP changed between lookups ({} → {})", info.ip, x.ip),
+        Err(e) => log::info!("network flags unavailable from ip-api.com: {e}"),
+    }
+}
+
+/// Copy network fields from `src` where `dst` has none.
+pub fn merge_network(dst: &mut GeoInfo, src: &GeoInfo) {
+    for (d, s) in [(&mut dst.isp, &src.isp), (&mut dst.org, &src.org), (&mut dst.asn, &src.asn), (&mut dst.as_name, &src.as_name)] {
+        if d.is_empty() && !s.is_empty() {
+            d.clone_from(s);
+        }
+    }
+    dst.hosting = dst.hosting.or(src.hosting);
+    dst.proxy = dst.proxy.or(src.proxy);
+    dst.mobile = dst.mobile.or(src.mobile);
 }
 
 fn describe_reqwest(e: reqwest::Error) -> String {
@@ -134,7 +181,28 @@ fn validate(mut info: GeoInfo) -> Result<GeoInfo, String> {
 }
 
 fn s(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+    v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+fn b(v: &Value, k: &str) -> Option<bool> {
+    v.get(k).and_then(Value::as_bool)
+}
+
+/// `15169`, `"15169"`, `"AS15169"` or `"AS15169 Google LLC"` → (`AS15169`, name).
+pub fn normalize_asn(v: Option<&Value>) -> (String, String) {
+    let raw = match v {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(t)) => t.trim().to_string(),
+        _ => return (String::new(), String::new()),
+    };
+    let (num, name) = match raw.split_once(char::is_whitespace) {
+        Some((a, rest)) => (a.to_string(), rest.trim().to_string()),
+        None => (raw, String::new()),
+    };
+    let digits = num.trim_start_matches(|c| c == 'A' || c == 'S' || c == 'a' || c == 's');
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) || digits == "0" {
+        return (String::new(), name);
+    }
+    (format!("AS{digits}"), name)
 }
 fn f(v: &Value, k: &str) -> f64 {
     v.get(k).and_then(|x| x.as_f64().or_else(|| x.as_str().and_then(|t| t.parse().ok()))).unwrap_or(f64::NAN)
@@ -145,6 +213,9 @@ pub fn parse_ipwhois(v: &Value) -> Result<GeoInfo, String> {
         return Err(format!("ipwho.is error: {}", s(v, "message")));
     }
     let tz = v.get("timezone").map(|t| if t.is_string() { t.as_str().unwrap_or("").to_string() } else { s(t, "id") }).unwrap_or_default();
+    let conn = v.get("connection").filter(|c| c.is_object());
+    let sec = v.get("security").filter(|c| c.is_object());
+    let (asn, _) = normalize_asn(conn.and_then(|c| c.get("asn")));
     Ok(GeoInfo {
         ip: s(v, "ip"),
         country: s(v, "country"),
@@ -154,6 +225,15 @@ pub fn parse_ipwhois(v: &Value) -> Result<GeoInfo, String> {
         latitude: f(v, "latitude"),
         longitude: f(v, "longitude"),
         timezone: tz,
+        isp: conn.map(|c| s(c, "isp")).unwrap_or_default(),
+        org: conn.map(|c| s(c, "org")).unwrap_or_default(),
+        asn,
+        // `security` is only present on paid ipwho.is plans.
+        hosting: sec.and_then(|x| b(x, "hosting")),
+        proxy: sec.map(|x| ["proxy", "vpn", "tor", "anonymous"].iter().filter_map(|k| b(x, k)).collect::<Vec<_>>()).and_then(|f| {
+            (!f.is_empty()).then(|| f.into_iter().any(|x| x))
+        }),
+        mobile: None,
         ..Default::default()
     })
 }
@@ -162,6 +242,7 @@ pub fn parse_ipapi_com(v: &Value) -> Result<GeoInfo, String> {
     if s(v, "status") != "success" {
         return Err(format!("ip-api.com error: {}", s(v, "message")));
     }
+    let (asn, as_name) = normalize_asn(v.get("as"));
     Ok(GeoInfo {
         ip: s(v, "query"),
         country: s(v, "country"),
@@ -171,6 +252,13 @@ pub fn parse_ipapi_com(v: &Value) -> Result<GeoInfo, String> {
         latitude: f(v, "lat"),
         longitude: f(v, "lon"),
         timezone: s(v, "timezone"),
+        isp: s(v, "isp"),
+        org: s(v, "org"),
+        as_name: if s(v, "asname").is_empty() { as_name } else { s(v, "asname") },
+        asn,
+        hosting: b(v, "hosting"),
+        proxy: b(v, "proxy"),
+        mobile: b(v, "mobile"),
         ..Default::default()
     })
 }
@@ -196,6 +284,9 @@ pub fn parse_ipapi_co(v: &Value) -> Result<GeoInfo, String> {
         longitude: f(v, "longitude"),
         timezone: s(v, "timezone"),
         locale,
+        // ipapi.co puts the AS owner in `org` (e.g. "GOOGLE").
+        as_name: s(v, "org"),
+        asn: normalize_asn(v.get("asn")).0,
         ..Default::default()
     })
 }

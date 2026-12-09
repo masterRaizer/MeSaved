@@ -8,12 +8,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod browser;
+#[cfg(test)]
+mod e2e;
 mod config;
 mod extensions;
 mod geoip;
 mod helper_ext;
 mod icon;
 mod locale;
+mod locations;
 mod logging;
 mod proxy;
 mod secret;
@@ -70,6 +73,14 @@ fn cli_launch(target: Option<&str>) -> i32 {
         return 2;
     };
     let extension_dirs = profile.extensions.iter().filter_map(|id| cfg.extension(id).map(|e| e.path.clone())).collect();
+    let candidates = match locations::candidates(&cfg, &profile) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    println!("[{}] location: {} ({} candidate proxy(s))", profile.name, locations::describe(&cfg, &profile.location), candidates.len());
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -80,7 +91,7 @@ fn cli_launch(target: Option<&str>) -> i32 {
     let sessions = session::SessionManager::new(rt.handle().clone());
     let id = profile.id.clone();
     let name = profile.name.clone();
-    if let Err(e) = sessions.launch(session::LaunchRequest { profile, browser, extension_dirs }) {
+    if let Err(e) = sessions.launch(session::LaunchRequest { profile, candidates, browser, extension_dirs }) {
         eprintln!("{e}");
         return 1;
     }
@@ -92,7 +103,7 @@ fn cli_launch(target: Option<&str>) -> i32 {
             session::Phase::Starting(m) => m.clone(),
             session::Phase::Running => {
                 let region = st.region.as_ref().map(|r| format!("{} · {}", r.timezone, r.locale)).unwrap_or_default();
-                let geo = st.geo.as_ref().map(|g| format!(" · exit {}", g.summary())).unwrap_or_default();
+                let geo = st.geo.as_ref().map(|g| format!(" · exit {} · network {}", g.summary(), g.network_summary())).unwrap_or_default();
                 format!("running (pid {}) · {region}{geo}", st.pid.unwrap_or(0))
             }
             other => format!("{other:?}"),

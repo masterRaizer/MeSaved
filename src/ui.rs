@@ -13,6 +13,7 @@ use crate::config::{self, now_unix, AppConfig, ExtensionEntry, ExtensionSource, 
 use crate::extensions;
 use crate::geoip::{self, Route};
 use crate::locale;
+use crate::locations;
 use crate::logging;
 use crate::session::{region_from_geo, LaunchRequest, Phase, SessionManager, SessionState};
 
@@ -332,10 +333,13 @@ impl App {
             return;
         };
         let Some(profile) = self.cfg.profile(id).cloned() else { return };
-        if let Err(e) = profile.proxy() {
-            self.notify(format!("Fix the proxy first: {e}"), true);
-            return;
-        }
+        let candidates = match locations::candidates(&self.cfg, &profile) {
+            Ok(c) => c,
+            Err(e) => {
+                self.notify(e, true);
+                return;
+            }
+        };
         if !profile.auto_region && locale::normalize_locale(&profile.manual_region.locale).is_none() {
             self.notify("Manual locale is invalid (expected e.g. tr-TR)", true);
             return;
@@ -345,7 +349,7 @@ impl App {
             p.last_launched_at = Some(now_unix());
         }
         self.save_now();
-        if let Err(e) = self.sessions.launch(LaunchRequest { profile, browser, extension_dirs }) {
+        if let Err(e) = self.sessions.launch(LaunchRequest { profile, candidates, browser, extension_dirs }) {
             self.notify(e, true);
         }
     }

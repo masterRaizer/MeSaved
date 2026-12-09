@@ -6,13 +6,26 @@
 //   * timezone: Intl.DateTimeFormat defaults, Date local-time getters/setters,
 //     Date#getTimezoneOffset, Date#toString family, Date.parse / new Date(...)
 //     for local-time inputs and Temporal.Now (when available);
-//   * geolocation: navigator.geolocation returns the region's coordinates.
+//   * language: navigator.language / navigator.languages (only if they differ);
+//   * geolocation: navigator.geolocation returns the region's coordinates;
+//   * workers: Worker / SharedWorker scripts are started through a tiny Blob
+//     bootstrap that applies this same shim first, so background threads see
+//     the same timezone and languages as the page (Chromium on Windows ignores
+//     the TZ variable, so without this workers would report the host zone).
 //
 // The configuration below is injected by MeSaved when the profile launches.
 (() => {
   "use strict";
   const CFG = /*__MESAVED_CONFIG__*/ null;
-  if (!CFG || globalThis.__mesavedEnvApplied) return;
+  if (!CFG) return;
+
+// The complete shim is one self-contained function (no free variables) so it
+// can be serialised into worker bootstraps. BOOT is null on pages and
+// `{ url, module }` inside a bootstrapped worker (url = the real script URL).
+const mesavedEnv = function mesavedEnv(CFG, BOOT) {
+  "use strict";
+  if (globalThis.__mesavedEnvApplied) return;
+  const SHIM_SOURCE = Function.prototype.toString.call(mesavedEnv);
   try {
     Object.defineProperty(globalThis, "__mesavedEnvApplied", { value: true, enumerable: false });
   } catch (_) {
@@ -310,6 +323,31 @@
     }
   }
 
+  // ------------------------------------------------------------------ language
+  const LANGS = Array.isArray(CFG.languages) && CFG.languages.length ? CFG.languages.map(String) : LOCALE ? [LOCALE] : null;
+  if (LANGS && globalThis.navigator) {
+    const NavProto = Object.getPrototypeOf(navigator);
+    const frozen = Object.freeze(LANGS.slice());
+    const getter = (name, fn) => {
+      try {
+        Object.defineProperty(NavProto, name, { get: fn, configurable: true, enumerable: true });
+      } catch (_) {
+        /* ignore */
+      }
+    };
+    try {
+      if (navigator.language !== LANGS[0]) {
+        getter("language", { language: function () { return LANGS[0]; } }.language);
+      }
+      const cur = navigator.languages;
+      if (!cur || Array.prototype.join.call(cur, ",") !== LANGS.join(",")) {
+        getter("languages", { languages: function () { return frozen; } }.languages);
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
   // --------------------------------------------------------------- geolocation
   const G = CFG.geolocation;
   if (G && Number.isFinite(G.latitude) && Number.isFinite(G.longitude) && globalThis.navigator && navigator.geolocation) {
@@ -380,4 +418,271 @@
       watches.delete(id);
     });
   }
+
+  // ------------------------------------------------------------------- workers
+  if (CFG.workers !== false) {
+    const GS = globalThis;
+    const NURL = GS.URL;
+    const NBlob = GS.Blob;
+    const createURL = NURL && NURL.createObjectURL;
+    const revokeURL = NURL && NURL.revokeObjectURL;
+    const BASE = BOOT && typeof BOOT.url === "string" ? BOOT.url : null;
+    const baseHref = () => {
+      if (BASE) return BASE;
+      try {
+        return document.baseURI;
+      } catch (_) {
+        return GS.location.href;
+      }
+    };
+    const json = (v) => JSON.stringify(v).replace(/</g, "\\u003c");
+    const CFG_JSON = json(CFG);
+    const blobURL = (source) => Reflect.apply(createURL, NURL, [new NBlob([source], { type: "text/javascript" })]);
+    // Classic workers: shim, then importScripts(real script) — synchronous, so
+    // the worker's message queue behaves exactly as without the bootstrap.
+    // Module workers: two static imports (shim module first, then the real
+    // module) so evaluation order is guaranteed without top-level await,
+    // which would drop messages posted before the module finished loading.
+    const bootstrap = (url, module, alive) => {
+      const shim = "(" + SHIM_SOURCE + ")(" + CFG_JSON + "," + json({ url, module, alive }) + ");\n";
+      if (!module) return blobURL(shim + "importScripts(" + json(url) + ");\n");
+      return blobURL("import " + json(blobURL(shim)) + ";\nimport " + json(url) + ";\n");
+    };
+
+    // Whether this document's Content-Security-Policy lets blob: workers
+    // start. A refused worker fails asynchronously, so the first dedicated
+    // worker is "guarded": messages are held until it proves it started and,
+    // if the policy refused it, a native worker transparently takes over.
+    const UNKNOWN = 0;
+    const ALLOWED = 1;
+    const BLOCKED = 2;
+    let blobStatus = UNKNOWN;
+    if (!BASE && GS.document && typeof document.addEventListener === "function") {
+      document.addEventListener(
+        "securitypolicyviolation",
+        (e) => {
+          if (String(e.blockedURI || "").startsWith("blob") && /^(worker|child|script|default)-src/.test(String(e.effectiveDirective || e.violatedDirective || ""))) {
+            blobStatus = BLOCKED;
+          }
+        },
+        true,
+      );
+    }
+    const isLoadFailure = (e) => !(GS.ErrorEvent && e instanceof GS.ErrorEvent) || (!e.message && !e.filename);
+
+    const guard = (w, token, makeNative) => {
+      const WP = Object.getPrototypeOf(w);
+      const post = WP.postMessage;
+      const term = WP.terminate;
+      const queue = [];
+      let state = "pending";
+      let native = null;
+      let timer = 0;
+      const own = (name, fn) => Object.defineProperty(w, name, { value: fn, writable: true, configurable: true, enumerable: false });
+      const settle = () => {
+        clearTimeout(timer);
+        w.removeEventListener("message", onMessage);
+        w.removeEventListener("error", onError);
+      };
+      const started = () => {
+        if (state !== "pending") return;
+        state = "blob";
+        if (blobStatus === UNKNOWN) blobStatus = ALLOWED;
+        settle();
+        delete w.postMessage;
+        delete w.terminate;
+        for (const a of queue.splice(0)) Reflect.apply(post, w, a);
+      };
+      const onMessage = (e) => {
+        if (e.data && e.data.__mesavedAlive === token) {
+          e.stopImmediatePropagation();
+          started();
+        }
+      };
+      const onError = (e) => {
+        if (state !== "pending" || !isLoadFailure(e)) return;
+        // Refused by the page's CSP: hide the failure and run the real script natively.
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        blobStatus = BLOCKED;
+        settle();
+        try {
+          native = makeNative();
+        } catch (err) {
+          state = "dead";
+          w.dispatchEvent(new Event("error"));
+          return;
+        }
+        state = "native";
+        native.addEventListener("message", (m) => {
+          w.dispatchEvent(new MessageEvent("message", { data: m.data, origin: m.origin, lastEventId: m.lastEventId, source: m.source, ports: Array.from(m.ports || []) }));
+        });
+        native.addEventListener("messageerror", (m) => {
+          w.dispatchEvent(new MessageEvent("messageerror", { data: m.data, origin: m.origin }));
+        });
+        native.addEventListener("error", (x) => {
+          const init = { message: x.message, filename: x.filename, lineno: x.lineno, colno: x.colno, error: x.error, cancelable: true };
+          const copy = GS.ErrorEvent ? new GS.ErrorEvent("error", init) : new Event("error", { cancelable: true });
+          if (!w.dispatchEvent(copy)) x.preventDefault();
+        });
+        for (const a of queue.splice(0)) Reflect.apply(post, native, a);
+      };
+      // Registered before the page can add its own listeners, so the page
+      // never observes the handshake or the refused bootstrap.
+      w.addEventListener("message", onMessage);
+      w.addEventListener("error", onError);
+      own("postMessage", function postMessage(...a) {
+        if (state === "pending") queue.push(a);
+        else if (state === "native") Reflect.apply(post, native, a);
+        else if (state === "blob") Reflect.apply(post, w, a);
+      });
+      own("terminate", function terminate() {
+        queue.length = 0;
+        if (state === "native") Reflect.apply(term, native, []);
+        Reflect.apply(term, w, []);
+        if (state === "pending") {
+          state = "dead";
+          settle();
+        }
+      });
+      // A worker that neither reports in nor fails (e.g. slow script fetch
+      // before the handshake could run) is treated as started.
+      timer = setTimeout(started, 4000);
+    };
+
+    // SharedWorker ports cannot be re-routed after the fact, so while the
+    // policy is unknown a SharedWorker starts natively and a throw-away
+    // dedicated worker settles the question for the next one.
+    let probing = false;
+    const probe = (NativeWorker) => {
+      if (probing || blobStatus !== UNKNOWN || typeof NativeWorker !== "function") return;
+      probing = true;
+      try {
+        const p = new NativeWorker(blobURL("postMessage(1);"));
+        const done = (status) => {
+          if (blobStatus === UNKNOWN) blobStatus = status;
+          p.terminate();
+        };
+        p.addEventListener("message", () => done(ALLOWED));
+        p.addEventListener("error", (e) => {
+          e.preventDefault();
+          done(BLOCKED);
+        });
+      } catch (_) {
+        blobStatus = BLOCKED;
+      }
+    };
+
+    const NativeWorker = GS.Worker;
+    const wrapWorkerCtor = (name, shared) => {
+      const Native = GS[name];
+      if (typeof Native !== "function" || !createURL || typeof NBlob !== "function") return;
+      const sharedCache = new Map();
+      const W = new Proxy(Native, {
+        construct(target, args, newTarget) {
+          const nt = newTarget === W ? target : newTarget;
+          const makeNative = () => Reflect.construct(target, args, nt);
+          if (blobStatus === BLOCKED || args.length < 1) return makeNative();
+          let url = null;
+          try {
+            url = new NURL(String(args[0]), baseHref()).href;
+          } catch (_) {
+            url = null;
+          }
+          // data:, file: etc. keep their native (opaque-origin) semantics.
+          if (!url || !/^(https?|blob):/i.test(url)) return makeNative();
+          const opts = args[1];
+          const module = opts !== null && typeof opts === "object" && opts.type === "module";
+          const rest = Array.prototype.slice.call(args, 1);
+          try {
+            if (shared) {
+              if (blobStatus !== ALLOWED) {
+                probe(NativeWorker);
+                return makeNative();
+              }
+              const key = url + (module ? "|module" : "|classic");
+              let boot = sharedCache.get(key);
+              if (!boot) {
+                boot = bootstrap(url, module, null);
+                sharedCache.set(key, boot);
+              }
+              return Reflect.construct(target, [boot].concat(rest), nt);
+            }
+            const guarded = blobStatus === UNKNOWN;
+            const token = guarded ? Math.random().toString(36).slice(2) + Date.now().toString(36) : null;
+            const boot = bootstrap(url, module, token);
+            setTimeout(() => Reflect.apply(revokeURL, NURL, [boot]), 60000);
+            const w = Reflect.construct(target, [boot].concat(rest), nt);
+            if (guarded) guard(w, token, makeNative);
+            return w;
+          } catch (_) {
+            // Refused synchronously (Trusted Types, some CSP implementations).
+            blobStatus = BLOCKED;
+            return makeNative();
+          }
+        },
+      });
+      defineMethod(Native.prototype, "constructor", W);
+      defineMethod(GS, name, W);
+    };
+    wrapWorkerCtor("Worker", false);
+    wrapWorkerCtor("SharedWorker", true);
+
+    // Tell a guarding parent that this bootstrapped worker is running.
+    if (BOOT && BOOT.alive && typeof GS.postMessage === "function") {
+      try {
+        GS.postMessage({ __mesavedAlive: BOOT.alive });
+      } catch (_) {
+        /* ignore */
+      }
+    }
+
+    // Inside a bootstrapped worker the global's URL is the blob: bootstrap;
+    // make relative URLs and `location` behave as for the real script URL.
+    if (BASE) {
+      const res = (u) => {
+        try {
+          return new NURL(String(u), BASE).href;
+        } catch (_) {
+          return u;
+        }
+      };
+      if (typeof GS.importScripts === "function") {
+        const nativeImport = GS.importScripts;
+        defineMethod(GS, "importScripts", function importScripts(...urls) {
+          return Reflect.apply(nativeImport, this, urls.map(res));
+        });
+      }
+      if (typeof GS.fetch === "function") {
+        const nativeFetch = GS.fetch;
+        defineMethod(GS, "fetch", function fetch(input, ...rest) {
+          const i = typeof input === "string" || input instanceof NURL ? res(input) : input;
+          return Reflect.apply(nativeFetch, this, [i].concat(rest));
+        });
+      }
+      if (GS.XMLHttpRequest && GS.XMLHttpRequest.prototype.open) {
+        const XP = GS.XMLHttpRequest.prototype;
+        const nativeOpen = XP.open;
+        defineMethod(XP, "open", function open(method, url, ...rest) {
+          return Reflect.apply(nativeOpen, this, [method, res(url)].concat(rest));
+        });
+      }
+      try {
+        const u = new NURL(BASE);
+        const loc = Object.create(GS.WorkerLocation ? GS.WorkerLocation.prototype : Object.prototype);
+        for (const k of ["href", "origin", "protocol", "host", "hostname", "port", "pathname", "search", "hash"]) {
+          Object.defineProperty(loc, k, { get: () => u[k], enumerable: true, configurable: true });
+        }
+        defineMethod(loc, "toString", function toString() {
+          return u.href;
+        });
+        Object.defineProperty(GS, "location", { get: { location: function () { return loc; } }.location, configurable: true, enumerable: true });
+      } catch (_) {
+        /* keep the native location */
+      }
+    }
+  }
+};
+
+  mesavedEnv(CFG, null);
 })();
