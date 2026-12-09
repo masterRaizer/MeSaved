@@ -1,8 +1,7 @@
 //! Process helpers shared by both editions.
 
+#[cfg(any(windows, test))]
 use std::process::Command;
-#[cfg(unix)]
-use std::process::Stdio;
 
 /// Windows: do not flash a console window for helper commands.
 #[cfg(windows)]
@@ -26,14 +25,37 @@ pub fn terminate_tree(pid: u32) {
     }
     #[cfg(unix)]
     {
-        let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).output();
-        for _ in 0..30 {
+        if pid <= 1 {
+            return;
+        }
+        signal_tree(pid, libc::SIGTERM);
+        for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if !process_alive(pid) {
                 return;
             }
         }
-        let _ = Command::new("kill").args(["-KILL", &format!("-{pid}")]).output();
+        signal_tree(pid, libc::SIGKILL);
+    }
+}
+
+/// Signal the process group led by `pid` (browsers are started as group
+/// leaders), or just the process when it leads no group. Uses the system
+/// call directly: the `kill` command's parsing of negative ids differs
+/// between implementations and must not be trusted with a group id.
+#[cfg(unix)]
+fn signal_tree(pid: u32, signal: libc::c_int) {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return };
+    if pid <= 1 {
+        return;
+    }
+    // SAFETY: plain system calls with validated, positive process ids.
+    unsafe {
+        if libc::getpgid(pid) == pid {
+            libc::kill(-pid, signal);
+        } else {
+            libc::kill(pid, signal);
+        }
     }
 }
 
@@ -57,5 +79,42 @@ pub fn process_alive(pid: u32) -> bool {
 
 #[cfg(unix)]
 pub fn process_alive(pid: u32) -> bool {
-    Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    // An exited child that was not reaped yet still "exists": not alive.
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat.rsplit(')').next().map(|rest| !rest.trim_start().starts_with('Z')).unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    #[test]
+    fn terminate_tree_stops_only_the_given_group() {
+        let mut child = Command::new("sh").args(["-c", "sleep 30 & sleep 30"]).process_group(0).spawn().unwrap();
+        let pid = child.id();
+        assert!(process_alive(pid));
+        assert!(process_alive(std::process::id()));
+        let started = std::time::Instant::now();
+        terminate_tree(pid);
+        assert!(!process_alive(pid), "the group leader is gone");
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "a graceful stop is enough");
+        let _ = child.wait();
+        // This test process (another group) is untouched, and bogus ids are ignored.
+        assert!(process_alive(std::process::id()));
+        terminate_tree(0);
+        terminate_tree(1);
+        assert!(!process_alive(0));
+        assert!(!process_alive(u32::MAX));
+    }
 }

@@ -101,12 +101,10 @@ fn round5(v: f64) -> f64 {
     (v * 100_000.0).round() / 100_000.0
 }
 
-/// `Accept-Language` the way Gecko derives it from `intl.accept_languages`:
-/// evenly spaced q-values, e.g. `tr-TR,tr;q=0.8,en-US;q=0.5,en;q=0.3`.
+/// `Accept-Language` the way current Gecko derives it from
+/// `intl.accept_languages`: q drops by 0.1 per entry, e.g.
+/// `tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7` (verified against Firefox ESR 153).
 pub fn firefox_accept_language(languages: &[String]) -> String {
-    let n = languages.len();
-    let decimals: usize = if n < 10 { 1 } else { 2 };
-    let scale = 10f64.powi(decimals as i32);
     let mut out = String::new();
     for (i, lang) in languages.iter().enumerate() {
         if i > 0 {
@@ -114,13 +112,7 @@ pub fn firefox_accept_language(languages: &[String]) -> String {
         }
         out.push_str(lang);
         if i > 0 {
-            let q = 1.0 - i as f64 / n as f64;
-            let q = ((q * scale + 0.5).floor() / scale).max(1.0 / scale);
-            let _ = write!(out, ";q={q:.decimals$}");
-            // Gecko trims a trailing zero from two-decimal values.
-            if decimals == 2 && out.ends_with('0') {
-                out.pop();
-            }
+            let _ = write!(out, ";q=0.{}", 10usize.saturating_sub(i).max(1));
         }
     }
     out
@@ -647,10 +639,11 @@ mod tests {
     #[test]
     fn accept_language_matches_firefox_formatting() {
         let l = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
-        assert_eq!(firefox_accept_language(&l("en-US,en")), "en-US,en;q=0.5");
-        assert_eq!(firefox_accept_language(&l("tr-TR,tr,en-US,en")), "tr-TR,tr;q=0.8,en-US;q=0.5,en;q=0.3");
-        assert_eq!(firefox_accept_language(&l("de-DE,de,en-US")), "de-DE,de;q=0.7,en-US;q=0.3");
+        assert_eq!(firefox_accept_language(&l("en-US,en")), "en-US,en;q=0.9");
+        assert_eq!(firefox_accept_language(&l("tr-TR,tr,en-US,en")), "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
         assert_eq!(firefox_accept_language(&l("en-US")), "en-US");
+        let many: Vec<String> = (0..12).map(|i| format!("l{i}")).collect();
+        assert!(firefox_accept_language(&many).ends_with("l9;q=0.1,l10;q=0.1,l11;q=0.1"));
     }
 
     #[test]
@@ -659,12 +652,12 @@ mod tests {
         assert_eq!(e.timezone, "Europe/Istanbul");
         assert_eq!(e.locale, "tr-TR");
         assert_eq!(e.languages, ["tr-TR", "tr", "en-US", "en"]);
-        assert_eq!(e.accept_language, "tr-TR,tr;q=0.8,en-US;q=0.5,en;q=0.3");
+        assert_eq!(e.accept_language, "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
         assert_eq!(e.geolocation.as_ref().unwrap().latitude, 41.01384);
         assert!(!e.workers && e.live);
         let d = Env::direct(true);
         assert!(d.timezone.is_empty() && d.geolocation.is_none());
-        assert_eq!(d.accept_language, "en-US,en;q=0.5");
+        assert_eq!(d.accept_language, "en-US,en;q=0.9");
         // The shim receives exactly these field names.
         let v = serde_json::to_value(&e).unwrap();
         for k in ["timezone", "locale", "languages", "geolocation", "workers", "live"] {

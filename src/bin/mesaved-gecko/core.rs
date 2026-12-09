@@ -871,7 +871,7 @@ mod tests {
         assert_eq!(st["exit"]["class"], "residential");
         assert_eq!(st["exit"]["class_label"], "Residential / Clean");
         assert_eq!(st["env"]["timezone"], "Europe/Istanbul");
-        assert_eq!(st["env"]["accept_language"], "tr-TR,tr;q=0.8,en-US;q=0.5,en;q=0.3");
+        assert_eq!(st["env"]["accept_language"], "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
         assert!(matches!(core.bridge.upstream(), Upstream::Proxy(p) if p.host == "10.0.0.1"));
 
         // Live switch: same relay, new upstream, new region.

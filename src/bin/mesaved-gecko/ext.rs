@@ -235,7 +235,7 @@ mod tests {
         assert!(!js.contains(&s.token));
         assert!(bridge_js(&s).contains(&s.event));
         let sess: Value = serde_json::from_str(&session_json(&s)).unwrap();
-        assert_eq!(sess["env"]["accept_language"], "tr-TR,tr;q=0.8,en-US;q=0.5,en;q=0.3");
+        assert_eq!(sess["env"]["accept_language"], "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
     }
 
     #[test]

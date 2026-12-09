@@ -2066,6 +2066,7 @@ dependencies = [
  "eframe",
  "egui",
  "image",
+ "libc",
  "log",
  "png 0.17.16",
  "reqwest",
