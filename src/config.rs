@@ -614,6 +614,10 @@ pub struct Profile {
     /// Apply the timezone / language shim inside Web Workers and
     /// SharedWorkers too (turn off for sites with a strict `worker-src` CSP).
     pub sync_workers: bool,
+    /// Do not open the browser unless the profile's proxy answered the
+    /// pre-launch check. Off only skips that check: traffic still has no way
+    /// out except through the proxy.
+    pub strict_proxy_only: bool,
 }
 
 /// Firefox-VPN-style location choice for a profile.
@@ -711,6 +715,7 @@ impl Default for Profile {
             last_launched_at: None,
             location: Location::Custom,
             sync_workers: true,
+            strict_proxy_only: true,
         }
     }
 }

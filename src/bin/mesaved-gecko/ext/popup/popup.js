@@ -259,6 +259,7 @@ function renderSettings(st) {
       sel.append(o);
     }
   }
+  $("opt-strict").checked = st.settings.strict_proxy_only !== false;
   $("opt-workers").checked = !!st.settings.sync_workers;
   $("opt-webrtc").checked = !!st.settings.webrtc_disabled;
   if (scheme === null) scheme = st.settings.default_scheme || "http";
@@ -367,6 +368,7 @@ function wire() {
       profileMsg(String(err.message || err));
     }
   });
+  $("opt-strict").addEventListener("change", (e) => act(() => api("POST", "/api/settings", { strict_proxy_only: e.target.checked })));
   $("opt-workers").addEventListener("change", (e) => act(() => api("POST", "/api/settings", { sync_workers: e.target.checked })));
   $("opt-webrtc").addEventListener("change", (e) => act(() => api("POST", "/api/settings", { webrtc_disabled: e.target.checked })));
   $("open-addons").addEventListener("click", async () => {

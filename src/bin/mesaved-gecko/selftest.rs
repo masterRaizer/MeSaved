@@ -2,8 +2,9 @@
 //! binary. No browser is started and no internet is needed.
 //!
 //! Checks the embedded icon, profile generation (`user.js` leak-prevention
-//! prefs, `policies.json`), the toolbar extension package, launch argument
-//! hygiene, the relay (forwarding + live hot-swap + kill switch), the control
+//! and strict-egress prefs, `policies.json`), the toolbar extension package
+//! (including its local-network guard), launch argument hygiene, the relay
+//! (forwarding, live hot-swap, kill switch, private-network guard), the control
 //! API's token enforcement, secret storage and, on Windows, the taskbar
 //! identity. Prints a report, writes `MeSaved-Gecko-selftest.log` next to the
 //! executable (or the temp dir) and returns the exit code (0 = all passed).
@@ -42,7 +43,7 @@ fn sample_geo() -> GeoInfo {
 }
 
 fn check_user_js() -> Result<String, String> {
-    let settings = LaunchSettings { relay_port: 45678, env: Env::for_geo(&sample_geo(), true), webrtc_disabled: false };
+    let settings = LaunchSettings { relay_port: 45678, control_port: 45679, env: Env::for_geo(&sample_geo(), true), webrtc_disabled: false };
     let js = profile::user_js(&settings, true);
     let required: [(&str, &str); 19] = [
         ("network.proxy.type", "1"),
@@ -77,6 +78,23 @@ fn check_user_js() -> Result<String, String> {
     Ok(format!("{} prefs: relay proxy, remote DNS, TRR off, WebRTC proxy-only, no webdriver, region tr-TR", js.matches("user_pref(").count()))
 }
 
+/// Every strict-egress preference, for a proxied and a direct-mode launch.
+fn check_strict_prefs() -> Result<String, String> {
+    let proxied = LaunchSettings { relay_port: 45678, control_port: 45679, env: Env::for_geo(&sample_geo(), true), webrtc_disabled: false };
+    let report = profile::verify_strict_egress(&profile::user_js(&proxied, true), 45678, 45679)?;
+    let direct = LaunchSettings { relay_port: 45678, control_port: 45679, env: Env::direct(true), webrtc_disabled: true };
+    profile::verify_strict_egress(&profile::user_js(&direct, false), 45678, 45679)?;
+    let policies = profile::verify_strict_policies(&profile::policies_json())?;
+    Ok(format!("{report}; policies: {policies}"))
+}
+
+fn check_scenarios<F>(suite: F) -> Result<String, String>
+where
+    F: std::future::Future<Output = std::io::Result<Vec<String>>>,
+{
+    check_async(async { suite.await.map(|lines| lines.join("; ")).map_err(|e| e.to_string()) })
+}
+
 fn check_policies() -> Result<String, String> {
     let v: serde_json::Value = serde_json::from_str(&profile::policies_json()).map_err(|e| format!("policies.json is not valid JSON: {e}"))?;
     let p = &v["policies"];
@@ -95,7 +113,7 @@ fn check_policies() -> Result<String, String> {
 }
 
 fn check_extension() -> Result<String, String> {
-    let session = Session { port: 45679, token: ext::random_token(), event: format!("mesaved:{}", &ext::random_token()[..32]), env: Env::for_geo(&sample_geo(), true) };
+    let session = Session { port: 45679, token: ext::random_token(), event: format!("mesaved:{}", &ext::random_token()[..32]), env: Env::for_geo(&sample_geo(), true), proxied: true };
     let xpi = ext::build_xpi(&session)?;
     ext::verify_xpi(&xpi, &session)
 }
@@ -191,11 +209,14 @@ pub fn run() -> i32 {
 
     rep.check("icon embedding", mesaved::icon::verify_embedded());
     rep.check("user.js (proxy, DNS, WebRTC, region)", check_user_js());
+    rep.check("strict egress prefs & policies", check_strict_prefs());
     rep.check("policies.json & Proton styling", check_policies());
     rep.check("toolbar extension package", check_extension());
     rep.check("clean isolated launch", check_args());
     rep.check("proxy parsing & secret storage", check_parsing());
     rep.check("proxy relay & live switching", check_relay());
+    rep.check("kill switch (no direct fallback)", check_scenarios(mesaved::proxy::fixtures::verify_fail_closed()));
+    rep.check("local-network probe guard", check_scenarios(mesaved::proxy::fixtures::verify_private_guard()));
     rep.check("control API token enforcement", check_async(control::verify_auth()));
     rep.check("portable Gecko runtime", check_runtime());
     #[cfg(windows)]

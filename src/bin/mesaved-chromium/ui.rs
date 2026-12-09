@@ -700,6 +700,17 @@ impl App {
                     dirty = true;
                 }
                 if ui
+                    .add_enabled(!active, egui::Checkbox::new(&mut p.strict_proxy_only, "Strict proxy-only mode"))
+                    .on_hover_text(
+                        "On (recommended): the browser is not opened unless the proxy answers the pre-launch check. Off: it opens \
+                         anyway and pages show proxy errors until the proxy works. Either way the browser can only reach the network \
+                         through the proxy: there is no direct fallback, and pages cannot reach this computer or your local network.",
+                    )
+                    .changed()
+                {
+                    dirty = true;
+                }
+                if ui
                     .add_enabled(!active, egui::Checkbox::new(&mut p.sync_workers, "Sync timezone in Web Workers"))
                     .on_hover_text(
                         "Starts Worker / SharedWorker scripts through a small bootstrap so background threads report the same timezone and \

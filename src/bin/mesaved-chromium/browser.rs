@@ -457,7 +457,7 @@ fn write_json(path: &Path, v: &Value) -> io::Result<()> {
 
 /// Seed `Default/Preferences` and `Local State` so the profile's languages,
 /// WebRTC policy, geolocation permission and UI locale match the region.
-pub fn prepare_profile(user_data_dir: &Path, profile_name: &str, region: &RegionSettings, geolocation: bool) -> io::Result<()> {
+pub fn prepare_profile(user_data_dir: &Path, profile_name: &str, region: &RegionSettings, geolocation: bool, proxied: bool) -> io::Result<()> {
     let prefs_path = user_data_dir.join("Default").join("Preferences");
     let mut prefs = read_json(&prefs_path);
     let langs = accept_languages(&region.locale);
@@ -475,10 +475,22 @@ pub fn prepare_profile(user_data_dir: &Path, profile_name: &str, region: &Region
     // Geolocation answers come from the region (helper extension); allow so
     // the Permissions API state is consistent with the delivered positions.
     set_path(&mut prefs, "profile.default_content_setting_values.geolocation", json!(if geolocation { 1 } else { 0 }));
+    if proxied {
+        // No speculative DNS lookups or connections ahead of a navigation.
+        set_path(&mut prefs, "net.network_prediction_options", json!(NETWORK_PREDICTION_NEVER));
+        set_path(&mut prefs, "dns_prefetching.enabled", json!(false));
+    }
     write_json(&prefs_path, &prefs)?;
 
     let ls_path = user_data_dir.join("Local State");
     let mut ls = read_json(&ls_path);
+    if proxied {
+        // Chromium's own resolvers (DNS-over-HTTPS, the built-in async client)
+        // would talk to DNS servers directly; names are resolved by the proxy.
+        set_path(&mut ls, "dns_over_https.mode", json!("off"));
+        set_path(&mut ls, "dns_over_https.templates", json!(""));
+        set_path(&mut ls, "async_dns.enabled", json!(false));
+    }
     set_path(&mut ls, "intl.app_locale", json!(region.locale));
     set_path(&mut ls, "browser.has_seen_welcome_page", json!(true));
     write_json(&ls_path, &ls)
@@ -501,6 +513,88 @@ pub struct LaunchSpec {
     pub start_url: Option<String>,
 }
 
+/// `net.network_prediction_options`: 2 = never predict (no prefetch / preconnect).
+pub const NETWORK_PREDICTION_NEVER: u8 = 2;
+
+/// Send loopback requests to the proxy too (Chromium bypasses it for them by
+/// default), where the relay refuses them: pages cannot scan this machine.
+pub const PROXY_BYPASS_NONE: &str = "--proxy-bypass-list=<-loopback>";
+
+/// Added whenever a proxy is in use, so that nothing leaves beside it:
+/// no UDP transport, no loopback bypass, and none of Chromium's own
+/// background services (component and extension updates, variations,
+/// domain-reliability uploads, account sync, metrics uploads).
+pub const STRICT_EGRESS_SWITCHES: [&str; 7] = [
+    "--disable-quic",
+    PROXY_BYPASS_NONE,
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-domain-reliability",
+    "--disable-sync",
+    "--metrics-recording-only",
+];
+
+/// Features switched off whenever a proxy is in use: both resolve names
+/// without going through the proxy.
+pub const STRICT_EGRESS_DISABLED_FEATURES: [&str; 2] = ["AsyncDns", "DnsOverHttpsUpgrade"];
+
+/// Check that `args` (as produced for a proxied launch) contain every
+/// strict-egress switch and point at `relay` only.
+pub fn verify_strict_egress_args(args: &[String], relay: SocketAddr) -> Result<String, String> {
+    let has = |x: &str| args.iter().any(|a| a == x);
+    for switch in STRICT_EGRESS_SWITCHES {
+        if !has(switch) {
+            return Err(format!("missing {switch}"));
+        }
+    }
+    for required in [
+        format!("--proxy-server=http://{relay}"),
+        format!("--host-resolver-rules={HOST_RESOLVER_RULES}"),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string(),
+    ] {
+        if !has(&required) {
+            return Err(format!("missing {required}"));
+        }
+    }
+    let features: Vec<&String> = args.iter().filter(|a| a.starts_with("--disable-features=")).collect();
+    if features.len() != 1 {
+        return Err(format!("expected exactly one --disable-features switch (a second one would override the first), found {}", features.len()));
+    }
+    for f in STRICT_EGRESS_DISABLED_FEATURES {
+        if !features[0]["--disable-features=".len()..].split(',').any(|x| x == f) {
+            return Err(format!("feature {f} is not disabled"));
+        }
+    }
+    if args.iter().any(|a| a.starts_with("--proxy-bypass-list=") && a != PROXY_BYPASS_NONE || a.starts_with("--no-proxy-server") || a.starts_with("--proxy-pac-url") || a.starts_with("--proxy-auto-detect")) {
+        return Err("a switch weakens the proxy rule".into());
+    }
+    Ok(format!(
+        "{} + <-loopback>, resolver rules, WebRTC policy, features off: {}",
+        STRICT_EGRESS_SWITCHES.iter().filter(|s| **s != PROXY_BYPASS_NONE).copied().collect::<Vec<_>>().join(" "),
+        STRICT_EGRESS_DISABLED_FEATURES.join(",")
+    ))
+}
+
+/// Check the strict-egress settings `prepare_profile` writes for a proxied profile.
+pub fn verify_strict_egress_prefs(user_data_dir: &Path) -> Result<String, String> {
+    let prefs = read_json(&user_data_dir.join("Default").join("Preferences"));
+    let ls = read_json(&user_data_dir.join("Local State"));
+    let checks = [
+        ("Preferences net.network_prediction_options", &prefs["net"]["network_prediction_options"], json!(NETWORK_PREDICTION_NEVER)),
+        ("Preferences dns_prefetching.enabled", &prefs["dns_prefetching"]["enabled"], json!(false)),
+        ("Preferences webrtc.ip_handling_policy", &prefs["webrtc"]["ip_handling_policy"], json!(crate::helper_ext::WEBRTC_POLICY)),
+        ("Preferences webrtc.nonproxied_udp_enabled", &prefs["webrtc"]["nonproxied_udp_enabled"], json!(false)),
+        ("Local State dns_over_https.mode", &ls["dns_over_https"]["mode"], json!("off")),
+        ("Local State async_dns.enabled", &ls["async_dns"]["enabled"], json!(false)),
+    ];
+    for (name, got, want) in &checks {
+        if *got != want {
+            return Err(format!("{name} is {got}, expected {want}"));
+        }
+    }
+    Ok("DoH off, async DNS off, no prefetch/preconnect, WebRTC non-proxied UDP off".into())
+}
+
 pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
     let mut a = vec![
         format!("--user-data-dir={}", spec.user_data_dir.display()),
@@ -511,19 +605,24 @@ pub fn build_args(spec: &LaunchSpec) -> Vec<String> {
         format!("--accept-lang={}", accept_languages(&spec.region.locale)),
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
     ];
+    // Chromium honours only the last --disable-features switch: collect, emit once.
+    let mut disabled_features: Vec<&str> = Vec::new();
     if let Some(relay) = spec.relay {
         a.push(format!("--proxy-server=http://{relay}"));
         a.push(format!("--host-resolver-rules={HOST_RESOLVER_RULES}"));
-        // QUIC/HTTP3 is UDP and cannot traverse an HTTP proxy.
-        a.push("--disable-quic".into());
+        a.extend(STRICT_EGRESS_SWITCHES.iter().map(|s| s.to_string()));
+        disabled_features.extend(STRICT_EGRESS_DISABLED_FEATURES);
     }
     if !spec.extension_dirs.is_empty() {
         let list: Vec<String> = spec.extension_dirs.iter().map(|p| p.display().to_string()).collect();
         a.push(format!("--load-extension={}", list.join(",")));
         if spec.kind.is_branded_chrome() {
             // Re-enables --load-extension on Chrome builds that still honour it.
-            a.push("--disable-features=DisableLoadExtensionCommandLineSwitch".into());
+            disabled_features.push("DisableLoadExtensionCommandLineSwitch");
         }
+    }
+    if !disabled_features.is_empty() {
+        a.push(format!("--disable-features={}", disabled_features.join(",")));
     }
     if let Some(url) = spec.start_url.as_ref().filter(|u| !u.trim().is_empty()) {
         a.push(url.trim().to_string());
@@ -596,6 +695,30 @@ mod tests {
     }
 
     #[test]
+    fn proxied_launch_has_every_strict_egress_switch() {
+        let relay: SocketAddr = "127.0.0.1:49152".parse().unwrap();
+        for kind in [BrowserKind::Portable, BrowserKind::Chrome] {
+            let a = build_args(&spec(true, kind));
+            verify_strict_egress_args(&a, relay).unwrap();
+            for switch in ["--disable-quic", "--proxy-bypass-list=<-loopback>", "--disable-background-networking", "--disable-component-update", "--disable-domain-reliability", "--disable-sync", "--metrics-recording-only"] {
+                assert!(a.contains(&switch.to_string()), "{switch}");
+            }
+        }
+        // The verifier notices a missing switch, a weakened bypass list and a split feature list.
+        let good = build_args(&spec(true, BrowserKind::Portable));
+        let without = |x: &str| good.iter().filter(|a| *a != x).cloned().collect::<Vec<_>>();
+        assert!(verify_strict_egress_args(&without("--disable-quic"), relay).is_err());
+        assert!(verify_strict_egress_args(&without(PROXY_BYPASS_NONE), relay).is_err());
+        let mut weak = good.clone();
+        weak.push("--proxy-bypass-list=localhost".into());
+        assert!(verify_strict_egress_args(&weak, relay).is_err());
+        let mut split = good.clone();
+        split.push("--disable-features=Other".into());
+        assert!(verify_strict_egress_args(&split, relay).is_err());
+        assert!(verify_strict_egress_args(&build_args(&spec(false, BrowserKind::Portable)), relay).is_err());
+    }
+
+    #[test]
     fn args_never_contain_automation_switches() {
         for relay in [true, false] {
             for kind in [BrowserKind::Portable, BrowserKind::Chrome] {
@@ -613,15 +736,21 @@ mod tests {
     #[test]
     fn direct_mode_has_no_proxy_or_resolver_rules() {
         let a = build_args(&spec(false, BrowserKind::Chromium));
-        assert!(!a.iter().any(|x| x.starts_with("--proxy-server") || x.starts_with("--host-resolver-rules")));
+        assert!(!a.iter().any(|x| x.starts_with("--proxy-server") || x.starts_with("--host-resolver-rules") || x.starts_with("--proxy-bypass-list")));
+        assert!(!a.iter().any(|x| STRICT_EGRESS_SWITCHES.contains(&x.as_str()) || x.starts_with("--disable-features")));
     }
 
     #[test]
     fn branded_chrome_gets_load_extension_reenable() {
         let a = build_args(&spec(true, BrowserKind::Chrome));
-        assert!(a.contains(&"--disable-features=DisableLoadExtensionCommandLineSwitch".to_string()));
+        assert!(a.contains(&"--disable-features=AsyncDns,DnsOverHttpsUpgrade,DisableLoadExtensionCommandLineSwitch".to_string()));
         let b = build_args(&spec(true, BrowserKind::Portable));
-        assert!(!b.iter().any(|x| x.starts_with("--disable-features")));
+        assert!(b.contains(&"--disable-features=AsyncDns,DnsOverHttpsUpgrade".to_string()));
+        let c = build_args(&spec(false, BrowserKind::Chrome));
+        assert!(c.contains(&"--disable-features=DisableLoadExtensionCommandLineSwitch".to_string()));
+        for args in [a, b, c] {
+            assert_eq!(args.iter().filter(|x| x.starts_with("--disable-features")).count(), 1);
+        }
     }
 
     #[test]
@@ -636,8 +765,16 @@ mod tests {
         fs::create_dir_all(dir.join("Default")).unwrap();
         fs::write(dir.join("Default/Preferences"), r#"{"keep":{"me":1},"intl":{"other":true}}"#).unwrap();
         let r = RegionSettings { timezone: "Asia/Tokyo".into(), locale: "ja-JP".into(), latitude: 35.0, longitude: 139.0, accuracy: 20.0 };
-        prepare_profile(&dir, "QA JP", &r, true).unwrap();
+        prepare_profile(&dir, "QA JP", &r, true, false).unwrap();
+        let direct = read_json(&dir.join("Local State"));
+        assert!(direct.get("dns_over_https").is_none(), "a direct profile keeps Chromium's own DNS settings");
+        assert!(verify_strict_egress_prefs(&dir).is_err());
+        prepare_profile(&dir, "QA JP", &r, true, true).unwrap();
+        verify_strict_egress_prefs(&dir).unwrap();
         let p = read_json(&dir.join("Default/Preferences"));
+        assert_eq!(p["net"]["network_prediction_options"], 2);
+        assert_eq!(read_json(&dir.join("Local State"))["dns_over_https"]["mode"], "off");
+        assert_eq!(read_json(&dir.join("Local State"))["async_dns"]["enabled"], false);
         assert_eq!(p["keep"]["me"], 1);
         assert_eq!(p["intl"]["other"], true);
         assert_eq!(p["intl"]["accept_languages"], "ja-JP,ja,en-US,en");

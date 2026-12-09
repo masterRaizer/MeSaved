@@ -33,6 +33,9 @@ pub struct Session {
     /// Name of the private page event channel (random per launch).
     pub event: String,
     pub env: Env,
+    /// A proxy carries the traffic at launch (false: direct connection).
+    /// Tells the local-network guard what to do before the first state arrives.
+    pub proxied: bool,
 }
 
 /// 32 random bytes as hex, from the operating system's CSPRNG.
@@ -91,7 +94,7 @@ pub fn bridge_js(session: &Session) -> String {
 }
 
 pub fn session_json(session: &Session) -> String {
-    json!({ "port": session.port, "token": session.token, "event": session.event, "env": session.env }).to_string()
+    json!({ "port": session.port, "token": session.token, "event": session.event, "env": session.env, "proxied": session.proxied }).to_string()
 }
 
 /// Files of the package, in archive order (`manifest.json` first).
@@ -163,6 +166,29 @@ pub fn verify_xpi(xpi: &[u8], session: &Session) -> Result<String, String> {
     if sess["port"] != session.port || sess["token"] != session.token.as_str() || session.token.len() < 32 {
         return Err("session.json does not carry this launch's port and token".into());
     }
+    if sess["proxied"] != session.proxied {
+        return Err("session.json does not say whether the launch is proxied".into());
+    }
+    // The local-network guard: a blocking request listener needs these three.
+    let permissions: Vec<&str> = manifest["permissions"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    for need in ["<all_urls>", "webRequest", "webRequestBlocking"] {
+        if !permissions.contains(&need) {
+            return Err(format!("the manifest lacks the {need} permission"));
+        }
+    }
+    let background = String::from_utf8(read_xpi_file(xpi, "background.js")?).map_err(|e| e.to_string())?;
+    let listener = "browser.webRequest.onBeforeRequest.addListener(guardLocalNetwork, { urls: [\"<all_urls>\", \"ws://*/*\", \"wss://*/*\"] }, [\"blocking\"]);";
+    let (Some(registered), Some(first_await)) = (background.find(listener), background.find("await ")) else {
+        return Err("background.js does not register the local-network guard".into());
+    };
+    if registered > first_await {
+        return Err("the local-network guard is registered after asynchronous start-up code".into());
+    }
+    for need in ["function isPrivateHost(", "port === SESSION.port", "from.startsWith(OWN_ORIGIN)", "{ cancel: true }"] {
+        if !background.contains(need) {
+            return Err(format!("the local-network guard is incomplete ({need})"));
+        }
+    }
     let inject = String::from_utf8(read_xpi_file(xpi, "inject.js")?).map_err(|e| e.to_string())?;
     if inject.contains("__MESAVED_") || !inject.contains("function mesavedEnv(") || !inject.contains(&session.event) {
         return Err("inject.js still has unfilled placeholders".into());
@@ -170,7 +196,7 @@ pub fn verify_xpi(xpi: &[u8], session: &Session) -> Result<String, String> {
     if inject.contains(&session.token) || String::from_utf8_lossy(&read_xpi_file(xpi, "bridge.js")?).contains(&session.token) {
         return Err("the bearer token leaked into a content script".into());
     }
-    Ok(format!("{names} files, {} bytes, id {EXTENSION_ID}, version {}", xpi.len(), manifest["version"].as_str().unwrap_or("?")))
+    Ok(format!("{names} files, {} bytes, id {EXTENSION_ID}, version {}; blocking local-network guard registered at start-up", xpi.len(), manifest["version"].as_str().unwrap_or("?")))
 }
 
 #[cfg(test)]
@@ -180,7 +206,7 @@ mod tests {
 
     fn session() -> Session {
         let geo = GeoInfo { country_code: "TR".into(), timezone: "Europe/Istanbul".into(), locale: "tr-TR".into(), latitude: 41.0, longitude: 29.0, ..Default::default() };
-        Session { port: 40123, token: random_token(), event: format!("mesaved-{}", random_token()), env: Env::for_geo(&geo, true) }
+        Session { port: 40123, token: random_token(), event: format!("mesaved-{}", random_token()), env: Env::for_geo(&geo, true), proxied: true }
     }
 
     #[test]

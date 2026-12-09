@@ -23,9 +23,20 @@
 //! through the previous route is torn down, so nothing keeps flowing through
 //! the old exit. [`Upstream::Blocked`] is a kill switch: the relay stays up
 //! but refuses every request.
+//!
+//! **Fail closed.** With an upstream proxy configured there is exactly one way
+//! out: through that proxy. If it is unreachable, rejects the credentials,
+//! stalls or drops mid-session, the browser gets a gateway error (`502`/`504`,
+//! or a SOCKS5 failure reply) and the connection is closed. No code path
+//! connects to a destination directly in that mode.
+//!
+//! **Private-network guard.** While an upstream proxy is in use, destinations
+//! on this machine or its local network (loopback, RFC 1918, link-local,
+//! `localhost`, …) are refused before the upstream is even contacted, so a web
+//! page cannot use the relay to probe local services.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -53,6 +64,110 @@ pub struct BridgeStats {
     pub failures: AtomicU64,
     pub bytes_up: AtomicU64,
     pub bytes_down: AtomicU64,
+    /// Requests refused by the private-network guard.
+    pub blocked: AtomicU64,
+    /// Loopback ports that are never a destination, whatever the route: the
+    /// relay's own port and any registered with
+    /// [`Bridge::protect_loopback_port`] (MeSaved's control API).
+    protected_ports: RwLock<Vec<u16>>,
+}
+
+/// Behaviour switches of a relay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RelayOptions {
+    /// Refuse loopback / private / link-local destinations while an upstream
+    /// proxy is in use (see [`is_private_destination`]).
+    pub block_private_destinations: bool,
+    /// How long reaching the destination through the upstream may take
+    /// (TCP connect plus proxy handshake) before the browser gets `504`.
+    pub connect_timeout: Duration,
+}
+
+impl Default for RelayOptions {
+    fn default() -> Self {
+        RelayOptions { block_private_destinations: true, connect_timeout: CONNECT_TIMEOUT }
+    }
+}
+
+/// True for destinations that live on this machine or its local network:
+/// `localhost` names, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0/8`, `::1`, `::`, `fc00::/7`,
+/// `fe80::/10`, and IPv6 forms that embed one of those IPv4 ranges. IPv4
+/// literals are also recognised in their shorthand, hex and octal spellings
+/// (`127.1`, `0x7f000001`, `2130706433`).
+pub fn is_private_destination(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h == "localhost.localdomain" || h == "ip6-localhost" || h == "ip6-loopback" {
+        return true;
+    }
+    // An IPv6 zone id (`fe80::1%eth0`) is not part of the address.
+    let addr = h.split('%').next().unwrap_or(&h);
+    if let Ok(v6) = addr.parse::<Ipv6Addr>() {
+        return private_v6(v6);
+    }
+    parse_ipv4_loose(addr).is_some_and(private_v4)
+}
+
+/// True for names and addresses that mean "this machine".
+pub fn is_loopback_destination(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h == "localhost.localdomain" || h == "ip6-localhost" || h == "ip6-loopback" {
+        return true;
+    }
+    let addr = h.split('%').next().unwrap_or(&h);
+    let v4_local = |a: Ipv4Addr| a.octets()[0] == 127 || a.octets()[0] == 0;
+    if let Ok(v6) = addr.parse::<Ipv6Addr>() {
+        let s = v6.segments();
+        let embeds_v4 = s[..5] == [0, 0, 0, 0, 0] && (s[5] == 0xffff || s[5] == 0) || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+        return v6.is_loopback() || v6.is_unspecified() || (embeds_v4 && v4_local(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8)));
+    }
+    parse_ipv4_loose(addr).is_some_and(v4_local)
+}
+
+fn private_v4(a: Ipv4Addr) -> bool {
+    let o = a.octets();
+    o[0] == 0 || o[0] == 127 || o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168) || (o[0] == 169 && o[1] == 254) || a.is_broadcast()
+}
+
+fn private_v6(a: Ipv6Addr) -> bool {
+    let s = a.segments();
+    if a.is_loopback() || a.is_unspecified() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d) and NAT64 (64:ff9b::a.b.c.d).
+    let embeds_v4 = s[..5] == [0, 0, 0, 0, 0] && (s[5] == 0xffff || s[5] == 0) || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+    embeds_v4 && private_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8))
+}
+
+/// IPv4 literal the way browsers and `inet_aton` read it: 1–4 dot-separated
+/// numbers, each decimal, `0x` hex or `0`-prefixed octal, the last one filling
+/// the remaining bytes. `None` for anything that is a host name.
+fn parse_ipv4_loose(h: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(4);
+    for p in &parts {
+        let (digits, radix) = match p.strip_prefix("0x") {
+            Some(x) => (x, 16),
+            None if p.len() > 1 && p.starts_with('0') => (&p[1..], 8),
+            None => (*p, 10),
+        };
+        if p.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+            return None;
+        }
+        nums.push(if digits.is_empty() { 0 } else { u64::from_str_radix(digits, radix).ok()? });
+    }
+    let last = nums.pop()?;
+    if nums.iter().any(|n| *n > 255) || last >= 256u64.pow(4 - nums.len() as u32) {
+        return None;
+    }
+    let mut v = last as u32;
+    for (i, n) in nums.iter().enumerate() {
+        v |= (*n as u32) << (8 * (3 - i));
+    }
+    Some(Ipv4Addr::from(v))
 }
 
 /// Where the relay sends traffic.
@@ -104,13 +219,20 @@ impl std::fmt::Debug for Bridge {
 }
 
 impl Bridge {
-    /// Bind `127.0.0.1:0` and start relaying to `upstream` (`None` = direct).
+    /// Bind `127.0.0.1:0` and start relaying to `upstream` (`None` = direct)
+    /// with the default (strict) [`RelayOptions`].
     /// Must be called from within a Tokio runtime.
     pub async fn start(upstream: Option<ProxyConfig>) -> io::Result<Bridge> {
+        Bridge::start_with(upstream, RelayOptions::default()).await
+    }
+
+    pub async fn start_with(upstream: Option<ProxyConfig>, opts: RelayOptions) -> io::Result<Bridge> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let addr = listener.local_addr()?;
         let (tx, rx) = watch::channel(false);
         let stats = Arc::new(BridgeStats::default());
+        // The relay never connects to itself.
+        stats.protected_ports.write().unwrap().push(addr.port());
         let upstream: Upstream = upstream.into();
         log::info!("proxy relay listening on {addr} -> {}", upstream.label());
         let (gen_tx, gen_rx) = watch::channel(0u64);
@@ -141,7 +263,7 @@ impl Bridge {
                                 tokio::select! {
                                     _ = rx_conn.changed() => {}
                                     _ = rx_gen.changed() => {}
-                                    r = handle_client(sock, up, st.clone()) => {
+                                    r = handle_client(sock, up, st.clone(), opts) => {
                                         if let Err(e) = r {
                                             st.failures.fetch_add(1, Ordering::Relaxed);
                                             log::debug!("relay connection error: {e}");
@@ -182,6 +304,16 @@ impl Bridge {
 
     pub fn port(&self) -> u16 {
         self.addr.port()
+    }
+
+    /// Never relay to this loopback port, on any route (direct included).
+    /// Used for MeSaved's own control API so no page can reach it through
+    /// the relay.
+    pub fn protect_loopback_port(&self, port: u16) {
+        let mut ports = self.stats.protected_ports.write().unwrap();
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
     }
 
     pub fn upstream_label(&self) -> String {
@@ -294,14 +426,45 @@ fn split_absolute_http(url: &str) -> io::Result<(String, u16, String)> {
     Ok((host, port, path))
 }
 
-async fn handle_client(mut client: TcpStream, route: Upstream, stats: Arc<BridgeStats>) -> io::Result<()> {
+const FORBIDDEN: &[u8] = b"HTTP/1.1 403 Forbidden\r\nX-MeSaved-Blocked: private-destination\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// Shown when someone opens a local address in a tab while a proxy is active
+/// (plain HTTP only: browsers do not display the body of a refused CONNECT).
+const FORBIDDEN_PAGE_BODY: &str = "<!doctype html><meta charset=\"utf-8\"><title>Blocked by MeSaved</title>\
+<body style=\"font:15px system-ui,sans-serif;background:#1c1b22;color:#fbfbfe;margin:12vh auto;max-width:34em;padding:0 1.5em\">\
+<h1 style=\"font-size:1.35em\">MeSaved blocked this address</h1>\
+<p>This computer and its local network are not reachable while a proxy is active: pages must not be able to probe them.</p>\
+<p>Turn the proxy off to open local addresses.</p></body>";
+
+fn forbidden_page() -> Vec<u8> {
+    format!(
+        "HTTP/1.1 403 Forbidden\r\nX-MeSaved-Blocked: private-destination\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        FORBIDDEN_PAGE_BODY.len(),
+        FORBIDDEN_PAGE_BODY
+    )
+    .into_bytes()
+}
+
+/// The private-network guard (only while an upstream proxy carries the
+/// traffic) plus MeSaved's own loopback ports (on every route).
+fn refuses(opts: RelayOptions, proxied: bool, host: &str, port: u16, stats: &BridgeStats) -> bool {
+    let own_port = is_loopback_destination(host) && stats.protected_ports.read().unwrap().contains(&port);
+    let refuse = own_port || (proxied && opts.block_private_destinations && is_private_destination(host));
+    if refuse {
+        stats.blocked.fetch_add(1, Ordering::Relaxed);
+        log::debug!("relay refused a local destination: {host}:{port}");
+    }
+    refuse
+}
+
+async fn handle_client(mut client: TcpStream, route: Upstream, stats: Arc<BridgeStats>, opts: RelayOptions) -> io::Result<()> {
     // SOCKS5 greeting starts with 0x05; HTTP methods are ASCII letters.
     let mut first = [0u8; 1];
     let n = tokio::time::timeout(HEAD_TIMEOUT, client.peek(&mut first))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for the first byte"))??;
     if n == 1 && first[0] == 0x05 {
-        return handle_socks5_client(client, route, &stats).await;
+        return handle_socks5_client(client, route, &stats, opts).await;
     }
     let upstream: Option<ProxyConfig> = match route {
         Upstream::Direct => None,
@@ -318,7 +481,11 @@ async fn handle_client(mut client: TcpStream, route: Upstream, stats: Arc<Bridge
 
     if req.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_authority(&req.target, 443)?;
-        let mut remote = match tokio::time::timeout(CONNECT_TIMEOUT, open_tunnel(upstream.as_ref(), &host, port)).await {
+        if refuses(opts, upstream.is_some(), &host, port, &stats) {
+            let _ = client.write_all(FORBIDDEN).await;
+            return Ok(());
+        }
+        let mut remote = match tokio::time::timeout(opts.connect_timeout, open_tunnel(upstream.as_ref(), &host, port)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
@@ -335,14 +502,14 @@ async fn handle_client(mut client: TcpStream, route: Upstream, stats: Arc<Bridge
         }
         pipe(client, remote, &stats).await
     } else {
-        forward_plain_http(client, req, rest, upstream.as_ref(), &stats).await
+        forward_plain_http(client, req, rest, upstream.as_ref(), &stats, opts).await
     }
 }
 
 /// Browser-facing SOCKS5 (RFC 1928, no authentication, CONNECT only). The
 /// destination is passed on as a hostname whenever the browser sent one, so
 /// DNS still happens at the upstream proxy.
-async fn handle_socks5_client(mut client: TcpStream, route: Upstream, stats: &BridgeStats) -> io::Result<()> {
+async fn handle_socks5_client(mut client: TcpStream, route: Upstream, stats: &BridgeStats, opts: RelayOptions) -> io::Result<()> {
     let mut hdr = [0u8; 2];
     client.read_exact(&mut hdr).await?;
     let mut methods = vec![0u8; hdr[1] as usize];
@@ -393,7 +560,11 @@ async fn handle_socks5_client(mut client: TcpStream, route: Upstream, stats: &Br
             return Ok(());
         }
     };
-    let remote = match tokio::time::timeout(CONNECT_TIMEOUT, open_tunnel(upstream.as_ref(), &host, port)).await {
+    if refuses(opts, upstream.is_some(), &host, port, stats) {
+        client.write_all(&reply(0x02)).await?; // connection not allowed by ruleset
+        return Ok(());
+    }
+    let remote = match tokio::time::timeout(opts.connect_timeout, open_tunnel(upstream.as_ref(), &host, port)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             client.write_all(&reply(0x05)).await?;
@@ -425,6 +596,7 @@ async fn forward_plain_http(
     rest: Vec<u8>,
     upstream: Option<&ProxyConfig>,
     stats: &BridgeStats,
+    opts: RelayOptions,
 ) -> io::Result<()> {
     let (host, port, path) = match split_absolute_http(&req.target) {
         Ok(v) => v,
@@ -435,6 +607,11 @@ async fn forward_plain_http(
             return Err(e);
         }
     };
+
+    if refuses(opts, upstream.is_some(), &host, port, stats) {
+        let _ = client.write_all(&forbidden_page()).await;
+        return Ok(());
+    }
 
     // WebSocket upgrades over plain HTTP need the Upgrade/Connection headers.
     let is_upgrade = req.headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && !v.is_empty());
@@ -474,7 +651,7 @@ async fn forward_plain_http(
             _ => open_tunnel(upstream, &host, port).await,
         }
     };
-    let mut remote = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+    let mut remote = match tokio::time::timeout(opts.connect_timeout, connect).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
@@ -516,6 +693,11 @@ fn basic_auth(u: &ProxyConfig) -> Option<String> {
 }
 
 /// Open a raw byte tunnel to `host:port` through `upstream`.
+///
+/// With an upstream this never touches the destination itself: the host name
+/// travels to the proxy as text (SOCKS5 `ATYP = 0x03`, or the `CONNECT`
+/// authority) and is resolved there. Any failure is returned to the caller;
+/// there is no fallback to the `None` (direct) arm.
 pub async fn open_tunnel(upstream: Option<&ProxyConfig>, host: &str, port: u16) -> io::Result<BoxStream> {
     match upstream {
         None => {
@@ -1004,6 +1186,332 @@ pub mod fixtures {
         Ok(report)
     }
 
+    /// Origin that counts every TCP connection it accepts. It answers a
+    /// request like [`origin_server`]; a connection that sends nothing is
+    /// simply held open.
+    pub async fn counting_origin(body: &'static str) -> io::Result<(SocketAddr, Arc<AtomicU64>)> {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = l.local_addr()?;
+        let hits = Arc::new(AtomicU64::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if read_head(&mut s).await.is_ok() {
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    }
+                });
+            }
+        });
+        Ok((addr, hits))
+    }
+
+    /// An upstream proxy that can be switched off mid-session.
+    pub struct StoppableProxy {
+        pub addr: SocketAddr,
+        stop: watch::Sender<bool>,
+    }
+
+    impl StoppableProxy {
+        /// Stop listening and cut every connection it carries.
+        pub fn stop(&self) {
+            let _ = self.stop.send(true);
+        }
+    }
+
+    /// SOCKS5 upstream without authentication (domain and IPv4 requests),
+    /// always connecting to `127.0.0.1:<requested port>`, that dies on
+    /// [`StoppableProxy::stop`].
+    pub async fn stoppable_socks5_server() -> io::Result<StoppableProxy> {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = l.local_addr()?;
+        let (stop, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let mut rx_accept = rx.clone();
+            loop {
+                let mut s = tokio::select! {
+                    _ = rx_accept.changed() => break,
+                    r = l.accept() => match r { Ok((s, _)) => s, Err(_) => break },
+                };
+                let mut rx_conn = rx.clone();
+                tokio::spawn(async move {
+                    let serve = async {
+                        let mut h = [0u8; 2];
+                        s.read_exact(&mut h).await?;
+                        let mut m = vec![0u8; h[1] as usize];
+                        s.read_exact(&mut m).await?;
+                        s.write_all(&[0x05, 0x00]).await?;
+                        let mut rq = [0u8; 4];
+                        s.read_exact(&mut rq).await?;
+                        let skip = match rq[3] {
+                            0x03 => {
+                                let mut n = [0u8; 1];
+                                s.read_exact(&mut n).await?;
+                                n[0] as usize
+                            }
+                            0x01 => 4,
+                            _ => return Ok(()),
+                        };
+                        let mut name = vec![0u8; skip];
+                        s.read_exact(&mut name).await?;
+                        let mut pb = [0u8; 2];
+                        s.read_exact(&mut pb).await?;
+                        let mut target = TcpStream::connect((Ipv4Addr::LOCALHOST, u16::from_be_bytes(pb))).await?;
+                        s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]).await?;
+                        let _ = tokio::io::copy_bidirectional(&mut s, &mut target).await;
+                        io::Result::Ok(())
+                    };
+                    tokio::select! {
+                        _ = rx_conn.changed() => {}
+                        _ = serve => {}
+                    }
+                });
+            }
+        });
+        Ok(StoppableProxy { addr, stop })
+    }
+
+    /// A port nothing listens on (bound once, then released).
+    pub async fn dead_port() -> io::Result<u16> {
+        Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.port())
+    }
+
+    /// An "upstream" that accepts connections and then never says a word.
+    pub async fn silent_server() -> io::Result<SocketAddr> {
+        let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = l.local_addr()?;
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((s, _)) = l.accept().await {
+                held.push(s);
+            }
+        });
+        Ok(addr)
+    }
+
+    /// Status code the relay answers to a raw HTTP proxy request line
+    /// (`GET http://…` or `CONNECT host:port`). `0` = closed without answer.
+    pub async fn http_status_via_relay(relay: SocketAddr, method: &str, target: &str) -> io::Result<u16> {
+        let mut s = TcpStream::connect(relay).await?;
+        s.write_all(format!("{method} {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes()).await?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        while find_crlfcrlf(&buf).is_none() {
+            match s.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        Ok(String::from_utf8_lossy(&buf).split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0))
+    }
+
+    /// Reply code the relay's SOCKS5 front end gives to a CONNECT request
+    /// built from `address` (the raw `ATYP` byte and address bytes).
+    pub async fn socks5_reply_via_relay(relay: SocketAddr, address: &[u8], port: u16) -> io::Result<u8> {
+        let mut s = TcpStream::connect(relay).await?;
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut m = [0u8; 2];
+        s.read_exact(&mut m).await?;
+        let mut req = vec![0x05, 0x01, 0x00];
+        req.extend_from_slice(address);
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).await?;
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).await?;
+        Ok(rep[1])
+    }
+
+    fn socks_domain(host: &str) -> Vec<u8> {
+        let mut v = vec![0x03, host.len() as u8];
+        v.extend_from_slice(host.as_bytes());
+        v
+    }
+
+    fn check(ok: bool, what: impl FnOnce() -> String) -> io::Result<()> {
+        if ok {
+            Ok(())
+        } else {
+            Err(io::Error::other(what()))
+        }
+    }
+
+    /// Kill-switch verification, used by the unit tests and both
+    /// `--self-test`s. The destination is a counting server on this machine
+    /// that a direct connection *would* reach (the private-network guard is
+    /// switched off for these relays so that only fail-closed routing stands
+    /// between the request and that server): whatever goes wrong with the
+    /// upstream, the browser must get an error and the server must see
+    /// nothing.
+    pub async fn verify_fail_closed() -> io::Result<Vec<String>> {
+        let mut report = Vec::new();
+        let (origin, hits) = counting_origin("direct-target").await?;
+        let seen = || hits.load(Ordering::SeqCst);
+        let (ip, port) = ("127.0.0.1", origin.port());
+        let open = RelayOptions { block_private_destinations: false, connect_timeout: Duration::from_millis(700) };
+        let get = format!("http://{ip}:{port}/probe");
+        let connect = format!("{ip}:{port}");
+        let v4 = [0x01, 127, 0, 0, 1];
+
+        // 1. Upstream unreachable, for each proxy type.
+        for kind in ["socks5", "http", "https"] {
+            let up = ProxyConfig::parse(&format!("{kind}://user:pass@127.0.0.1:{}", dead_port().await?), ProxyKind::Http).map_err(io::Error::other)?;
+            let relay = Bridge::start_with(Some(up), open).await?;
+            let codes = (
+                http_status_via_relay(relay.addr(), "GET", &get).await?,
+                http_status_via_relay(relay.addr(), "CONNECT", &connect).await?,
+                socks5_reply_via_relay(relay.addr(), &v4, port).await?,
+            );
+            check(codes == (502, 502, 0x05), || format!("dead {kind} upstream: expected 502/502/SOCKS5 0x05, got {codes:?}"))?;
+            relay.stop();
+        }
+        check(seen() == 0, || format!("{} connection(s) reached the direct target while the upstream was unreachable", seen()))?;
+        report.push("upstream unreachable (SOCKS5, HTTP, HTTPS): 502 / SOCKS5 failure on every front end, 0 connections to the direct target".into());
+
+        // 2. Upstream accepts but never answers: bounded wait, then an error.
+        let silent = silent_server().await?;
+        let up = ProxyConfig::parse(&format!("socks5://{silent}"), ProxyKind::Socks5).map_err(io::Error::other)?;
+        let relay = Bridge::start_with(Some(up), open).await?;
+        let codes = (
+            http_status_via_relay(relay.addr(), "GET", &get).await?,
+            http_status_via_relay(relay.addr(), "CONNECT", &connect).await?,
+            socks5_reply_via_relay(relay.addr(), &v4, port).await?,
+        );
+        check(codes == (504, 504, 0x04), || format!("stalled upstream: expected 504/504/SOCKS5 0x04, got {codes:?}"))?;
+        relay.stop();
+        check(seen() == 0, || "a stalled upstream led to a direct connection".into())?;
+        report.push("upstream stalls: 504 / SOCKS5 timeout after the connect deadline, 0 connections to the direct target".into());
+
+        // 3. Upstream rejects the credentials.
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socks = socks5_server("user", "right", log.clone()).await?;
+        let http = http_proxy_server("user", "right", log.clone()).await?;
+        for up in [format!("socks5://user:wrong@{socks}"), format!("http://user:wrong@{http}")] {
+            let up = ProxyConfig::parse(&up, ProxyKind::Http).map_err(io::Error::other)?;
+            let relay = Bridge::start_with(Some(up), open).await?;
+            let codes = (http_status_via_relay(relay.addr(), "CONNECT", &connect).await?, socks5_reply_via_relay(relay.addr(), &v4, port).await?);
+            check(codes == (502, 0x05), || format!("rejected credentials: expected 502/SOCKS5 0x05, got {codes:?}"))?;
+            relay.stop();
+        }
+        check(seen() == 0 && log.lock().unwrap().is_empty(), || "rejected credentials still produced a connection".into())?;
+        report.push("upstream rejects the credentials: 502 / SOCKS5 failure, 0 connections to the direct target".into());
+
+        // 4. Upstream dies mid-session: the open tunnel is cut and nothing reconnects directly.
+        let upstream = stoppable_socks5_server().await?;
+        let up = ProxyConfig::parse(&format!("socks5://{}", upstream.addr), ProxyKind::Socks5).map_err(io::Error::other)?;
+        let relay = Bridge::start_with(Some(up), open).await?;
+        let mut held = TcpStream::connect(relay.addr()).await?;
+        held.write_all(format!("CONNECT {connect} HTTP/1.1\r\n\r\n").as_bytes()).await?;
+        let (head, _) = read_head(&mut held).await?;
+        check(head.starts_with(b"HTTP/1.1 200") && seen() == 1, || "could not open a tunnel through the live upstream".into())?;
+        upstream.stop();
+        let mut byte = [0u8; 1];
+        let cut = matches!(tokio::time::timeout(Duration::from_secs(3), held.read(&mut byte)).await, Ok(Ok(0)) | Ok(Err(_)));
+        check(cut, || "a tunnel stayed open after its upstream died".into())?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let codes = (
+            http_status_via_relay(relay.addr(), "GET", &get).await?,
+            http_status_via_relay(relay.addr(), "CONNECT", &connect).await?,
+            socks5_reply_via_relay(relay.addr(), &v4, port).await?,
+        );
+        check(codes == (502, 502, 0x05), || format!("after the upstream died: expected 502/502/SOCKS5 0x05, got {codes:?}"))?;
+        relay.stop();
+        check(seen() == 1, || format!("{} extra connection(s) reached the direct target after the upstream died", seen() - 1))?;
+        report.push("upstream dies mid-session: open tunnel cut, new requests get 502, no direct reconnect".into());
+        Ok(report)
+    }
+
+    /// Hosts the private-network guard must refuse, as a browser would put
+    /// them into a proxy request (IPv6 in brackets).
+    pub const PRIVATE_HOSTS: [&str; 16] = [
+        "127.0.0.1",
+        "127.8.9.10",
+        "localhost",
+        "app.localhost",
+        "192.168.1.1",
+        "10.0.0.5",
+        "172.16.0.1",
+        "172.31.255.254",
+        "169.254.169.254",
+        "0.0.0.0",
+        "2130706433",
+        "0x7f.1",
+        "[::1]",
+        "[fe80::1]",
+        "[fd12:3456::1]",
+        "[::ffff:192.168.1.1]",
+    ];
+
+    /// Private-network guard verification: through a relay with a *working*
+    /// upstream, every local destination is refused on all three front ends
+    /// and the upstream never hears about it; public names keep working.
+    pub async fn verify_private_guard() -> io::Result<Vec<String>> {
+        let mut report = Vec::new();
+        let (origin, hits) = counting_origin("mesaved-ok").await?;
+        let port = origin.port();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socks = socks5_server("u", "p", log.clone()).await?;
+        let up = ProxyConfig::parse(&format!("socks5://u:p@{socks}"), ProxyKind::Socks5).map_err(io::Error::other)?;
+        let relay = Bridge::start(Some(up.clone())).await?;
+        let addr = relay.addr();
+        for host in PRIVATE_HOSTS {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            let codes = (
+                http_status_via_relay(addr, "GET", &format!("http://{host}:{port}/probe")).await?,
+                http_status_via_relay(addr, "CONNECT", &format!("{host}:{port}")).await?,
+                socks5_reply_via_relay(addr, &socks_domain(bare), port).await?,
+            );
+            check(codes == (403, 403, 0x02), || format!("{host}: expected 403/403/SOCKS5 0x02, got {codes:?}"))?;
+        }
+        // Binary SOCKS5 address forms (what Firefox sends for IP literals).
+        let v6_loopback = [&[0x04u8][..], &Ipv6Addr::LOCALHOST.octets()].concat();
+        for raw in [vec![0x01, 127, 0, 0, 1], vec![0x01, 192, 168, 1, 1], vec![0x01, 10, 1, 2, 3], v6_loopback] {
+            let code = socks5_reply_via_relay(addr, &raw, port).await?;
+            check(code == 0x02, || format!("SOCKS5 address {raw:?}: expected reply 0x02, got {code:#04x}"))?;
+        }
+        check(hits.load(Ordering::SeqCst) == 0 && log.lock().unwrap().is_empty(), || {
+            format!("a refused destination still reached the upstream ({:?}) or the target ({} hits)", log.lock().unwrap(), hits.load(Ordering::SeqCst))
+        })?;
+        let refused = relay.stats.blocked.load(Ordering::Relaxed);
+        report.push(format!(
+            "{} local destinations (loopback, RFC 1918, link-local, localhost, IPv6 and numeric spellings) refused with 403 / SOCKS5 0x02 on every front end; upstream never contacted ({refused} refusals)",
+            PRIVATE_HOSTS.len() + 4
+        ));
+
+        // Public names are untouched, and the name itself goes upstream.
+        let host = "shop.mesaved.test";
+        expect(&get_via_relay(addr, host, port).await?, "mesaved-ok", "public name, plain HTTP")?;
+        expect(&connect_via_relay(addr, host, port).await?, "mesaved-ok", "public name, CONNECT")?;
+        expect(&socks5_via_relay(addr, host, port).await?, "mesaved-ok", "public name, SOCKS5")?;
+        check(log.lock().unwrap().iter().all(|h| h == host) && log.lock().unwrap().len() == 3, || format!("upstream log: {:?}", log.lock().unwrap()))?;
+        relay.stop();
+        report.push("public host names pass and reach the SOCKS5 upstream as names (ATYP 0x03): resolved by the proxy, not here".into());
+
+        // Without a proxy the relay behaves like the browser's own connection,
+        // except for MeSaved's own ports: those are never a destination.
+        let direct = Bridge::start(None).await?;
+        expect(&get_via_relay(direct.addr(), "127.0.0.1", port).await?, "mesaved-ok", "direct mode, loopback")?;
+        let (own, own_hits) = counting_origin("control-api").await?;
+        direct.protect_loopback_port(own.port());
+        for host in ["127.0.0.1", "localhost", "[::1]", "127.0.0.2", "0.0.0.0"] {
+            for (method, target) in [("GET", format!("http://{host}:{}/api/state", own.port())), ("CONNECT", format!("{host}:{}", own.port()))] {
+                let status = http_status_via_relay(direct.addr(), method, &target).await?;
+                check(status == 403, || format!("direct mode: {method} {target} answered {status}, expected 403"))?;
+            }
+        }
+        let code = socks5_reply_via_relay(direct.addr(), &[0x01, 127, 0, 0, 1], own.port()).await?;
+        check(code == 0x02, || format!("direct mode: SOCKS5 to a protected port answered {code:#04x}"))?;
+        let itself = http_status_via_relay(direct.addr(), "GET", &format!("http://127.0.0.1:{}/", direct.port())).await?;
+        check(itself == 403, || format!("the relay agreed to connect to itself ({itself})"))?;
+        check(own_hits.load(Ordering::SeqCst) == 0, || format!("a protected port was reached {} time(s)", own_hits.load(Ordering::SeqCst)))?;
+        expect(&get_via_relay(direct.addr(), "127.0.0.1", port).await?, "mesaved-ok", "direct mode, another loopback port")?;
+        direct.stop();
+        report.push("MeSaved's own loopback ports (relay, control API) are refused on every route, direct included; other local servers stay reachable without a proxy".into());
+        Ok(report)
+    }
+
     fn expect(got: &str, want: &str, what: &str) -> io::Result<()> {
         if got == want {
             Ok(())
@@ -1053,6 +1561,57 @@ mod tests {
     async fn upstream_can_be_hot_swapped_and_blocked() {
         let report = fixtures::verify_hot_swap().await.unwrap();
         assert_eq!(report.len(), 4, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn kill_switch_never_falls_back_to_direct() {
+        let report = fixtures::verify_fail_closed().await.unwrap();
+        assert_eq!(report.len(), 4, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn local_network_probes_are_refused_while_proxied() {
+        let report = fixtures::verify_private_guard().await.unwrap();
+        assert_eq!(report.len(), 3, "{report:?}");
+    }
+
+    #[test]
+    fn private_destination_classifier() {
+        for host in fixtures::PRIVATE_HOSTS {
+            assert!(is_private_destination(host), "{host} must be refused");
+        }
+        for host in ["LOCALHOST", "localhost.", "127.1", "017700000001", "0x7f000001", "10.255.255.255", "172.20.1.1", "169.254.0.1", "0.1.2.3", "255.255.255.255", "::", "::1", "fe80::1%eth0", "fc00::1", "febf::1", "::127.0.0.1", "64:ff9b::10.0.0.1", "0x", ""] {
+            assert!(is_private_destination(host), "{host} must be refused");
+        }
+        for host in [
+            "example.com", "shop.mesaved.test", "localhost.example.com", "notlocalhost", "10.example.com", "1.1.1.1", "8.8.8.8", "172.15.0.1", "172.32.0.1", "192.167.1.1", "192.169.1.1", "169.253.1.1", "126.255.255.255",
+            "128.0.0.1", "11.0.0.1", "2001:4860:4860::8888", "[2606:4700::1111]", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "fec0::1", "1.2.3.4.5", "1e3.net", "0xzz",
+        ] {
+            assert!(!is_private_destination(host), "{host} is public and must pass");
+        }
+    }
+
+    /// The SOCKS5 request for a host name carries the name itself.
+    #[tokio::test]
+    async fn socks5_upstream_gets_the_host_name_not_an_address() {
+        let (mut ours, mut theirs) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            theirs.read_exact(&mut greeting).await.unwrap();
+            theirs.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut head = [0u8; 5];
+            theirs.read_exact(&mut head).await.unwrap();
+            let mut rest = vec![0u8; head[4] as usize + 2];
+            theirs.read_exact(&mut rest).await.unwrap();
+            theirs.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            (head, rest)
+        });
+        let up = ProxyConfig::parse("socks5://proxy.example:1080", ProxyKind::Socks5).unwrap();
+        socks5_handshake(&mut ours, &up, "store.example.com.tr", 443).await.unwrap();
+        let (head, rest) = server.await.unwrap();
+        assert_eq!(head, [0x05, 0x01, 0x00, 0x03, 20], "CONNECT with ATYP = DOMAIN");
+        assert_eq!(&rest[..20], b"store.example.com.tr");
+        assert_eq!(&rest[20..], &443u16.to_be_bytes());
     }
 
     #[tokio::test]

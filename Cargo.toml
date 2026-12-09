@@ -1,6 +1,6 @@
 [package]
 name = "mesaved"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "MeSaved - isolated Localization & Geo-QA browser manager for Windows 11 (Chromium and Gecko editions)"

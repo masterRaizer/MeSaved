@@ -335,7 +335,7 @@ async fn handle(req: Request, core: &Arc<Core>) -> Result<Response, Response> {
         }
         ("POST", ["api", "settings"]) => {
             let body = body_json(&req)?;
-            core.set_settings(body["sync_workers"].as_bool(), body["webrtc_disabled"].as_bool());
+            core.set_settings(body["sync_workers"].as_bool(), body["webrtc_disabled"].as_bool(), body["strict_proxy_only"].as_bool());
             Ok(ok(core.state_json()))
         }
         ("POST", ["api", "profiles"]) => {

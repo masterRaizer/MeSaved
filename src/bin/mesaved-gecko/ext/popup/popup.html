@@ -94,6 +94,13 @@
         </div>
         <div id="profile-msg" class="muted small-text" hidden></div>
         <label class="check">
+          <input id="opt-strict" type="checkbox" />
+          <span>
+            Strict proxy-only mode
+            <small>Ask before opening the browser when the saved proxy is dead. Traffic never leaves outside the proxy either way.</small>
+          </span>
+        </label>
+        <label class="check">
           <input id="opt-workers" type="checkbox" />
           <span>
             Sync timezone in Web Workers

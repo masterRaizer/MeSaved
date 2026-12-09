@@ -392,6 +392,54 @@ pub fn run_manager() -> eframe::Result<()> {
     )
 }
 
+/// Answer to "the saved proxy is dead; what now?".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows dialog can answer
+pub enum DeadProxyChoice {
+    /// Check the proxy again.
+    Retry,
+    /// Open the browser with all traffic blocked (to pick another location).
+    OpenBlocked,
+    Quit,
+}
+
+pub fn dead_proxy_text(profile: &str, reason: &str) -> String {
+    format!(
+        "The proxy for profile “{profile}” is not working, so the browser was not opened (Strict proxy-only mode).\n\n\
+         Reason: {reason}\n\n\
+         Try Again — check the proxy again.\n\
+         Continue — open the browser with ALL traffic blocked, so you can pick another location from the MeSaved toolbar button.\n\
+         Cancel — quit.\n\n\
+         Nothing is sent outside the proxy in any of these cases."
+    )
+}
+
+/// Strict proxy-only mode: the profile's proxy did not come up. Never opens
+/// the browser on its own; without a way to ask (no Windows desktop) the
+/// answer is to quit, and `--open-blocked` is the explicit way past it.
+pub fn ask_dead_proxy(profile: &str, reason: &str) -> DeadProxyChoice {
+    let text = dead_proxy_text(profile, reason);
+    log::error!("MeSaved: {}", text.replace('\n', " "));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDCONTINUE, IDTRYAGAIN, MB_CANCELTRYCONTINUE, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND};
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (t, m) = (wide("MeSaved — proxy not working"), wide(&text));
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let answer = unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_CANCELTRYCONTINUE | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) };
+        match answer {
+            IDTRYAGAIN => DeadProxyChoice::Retry,
+            IDCONTINUE => DeadProxyChoice::OpenBlocked,
+            _ => DeadProxyChoice::Quit,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("MeSaved: {text}\n\n(No dialog on this system: run again with --open-blocked to open the browser with traffic blocked.)");
+        DeadProxyChoice::Quit
+    }
+}
+
 /// A plain message when something stops the browser from starting and there
 /// is no console to print to.
 pub fn show_error(title: &str, message: &str) {

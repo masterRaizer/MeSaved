@@ -35,6 +35,14 @@ use mesaved::{config, install_crypto_provider, logging};
 
 /// How long the first connect may delay the browser window.
 const INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Strict proxy-only mode gives the proxy longer before calling it dead.
+const STRICT_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Strict proxy-only mode: a profile whose proxy toggle is on does not get a
+/// browser window unless the proxy answered (or the user said to go ahead).
+fn needs_confirmation(profile: &core::GeckoProfile, status: core::Status) -> bool {
+    profile.connected && profile.strict_proxy_only && status != core::Status::Connected
+}
 
 fn print_help() {
     println!(
@@ -42,6 +50,8 @@ fn print_help() {
          USAGE:\n  \
          MeSaved-Gecko.exe [URL…]              open the browser (downloads Firefox ESR on first start)\n  \
          MeSaved-Gecko.exe --profile <name>    open (or create) an isolated profile\n  \
+         MeSaved-Gecko.exe --open-blocked      if the saved proxy is dead, open anyway with all traffic blocked\n  \
+         \x20                                     (to pick another location) instead of asking\n  \
          MeSaved-Gecko.exe --manager           optional control window: runtime, profiles, folders\n  \
          MeSaved-Gecko.exe --update-runtime    replace the runtime with the latest Firefox ESR\n  \
          MeSaved-Gecko.exe --self-test         verify the build without starting a browser (0 = pass)\n  \
@@ -56,6 +66,8 @@ fn print_help() {
 struct Options {
     profile: Option<String>,
     urls: Vec<String>,
+    /// Skip the dead-proxy question: open with traffic blocked.
+    open_blocked: bool,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -70,6 +82,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 }
                 opts.profile = Some(name.clone());
             }
+            "--open-blocked" => opts.open_blocked = true,
             u if browser::is_web_url(u) => opts.urls.push(u.to_string()),
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -100,12 +113,13 @@ async fn wait_closed(mut child: std::process::Child, profile_dir: PathBuf) {
     }
 }
 
-async fn supervise(runtime: Runtime, opts: Options) -> Result<(), String> {
+/// Runs the browser session(s); returns the process exit code.
+async fn supervise(runtime: Runtime, opts: Options) -> Result<i32, String> {
     let cfg_path = core::config_path();
     let target = opts.profile.clone().unwrap_or_else(|| GeckoConfig::load_from(&cfg_path).active_profile);
     if hand_over(&absolute(&profile::profile_dir(&target))).await {
         log::info!("profile “{target}” is already open; asked the running MeSaved for a new window");
-        return Ok(());
+        return Ok(0);
     }
 
     let core = Core::start(cfg_path, core::network_lookup()).await.map_err(|e| format!("cannot start the proxy relay: {e}"))?;
@@ -113,11 +127,13 @@ async fn supervise(runtime: Runtime, opts: Options) -> Result<(), String> {
     core.activate_profile(&target)?;
     let token = ext::random_token();
     let control = control::ControlServer::start(core.clone(), token.clone()).await.map_err(|e| format!("cannot start the control API: {e}"))?;
+    // No page may reach the control API through the relay, on any route.
+    core.bridge.protect_loopback_port(control.port());
     if let Err(e) = profile::install_policies(&runtime.dir) {
         log::warn!("cannot write policies.json into the runtime: {e}");
     }
     let relaunch_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("MeSaved-Gecko.exe"));
-    let mut urls = opts.urls;
+    let mut urls = opts.urls.clone();
 
     loop {
         let active = core.active_profile();
@@ -125,14 +141,53 @@ async fn supervise(runtime: Runtime, opts: Options) -> Result<(), String> {
         log::info!("profile “{}” → {}", active.name, dir.display());
 
         // Decide the route first: the region is baked into the profile.
-        core.initial_route(INITIAL_CONNECT_TIMEOUT).await;
+        // Whatever happens here, the relay passes nothing until a proxy
+        // answered (or the profile is set to a direct connection).
+        let mut quit = false;
+        let status = loop {
+            let timeout = if active.strict_proxy_only { STRICT_CONNECT_TIMEOUT } else { INITIAL_CONNECT_TIMEOUT };
+            let status = core.initial_route(timeout).await;
+            if !needs_confirmation(&active, status) {
+                break status;
+            }
+            let reason = match core.connection_message() {
+                m if !m.is_empty() => m,
+                _ => format!("the proxy did not answer within {} seconds", timeout.as_secs()),
+            };
+            log::warn!("strict proxy-only mode: the proxy of profile “{}” is not usable: {reason}", active.name);
+            if opts.open_blocked {
+                log::warn!("--open-blocked: opening the browser with all traffic blocked");
+                break status;
+            }
+            let (name, why) = (active.name.clone(), reason.clone());
+            match tokio::task::spawn_blocking(move || ui::ask_dead_proxy(&name, &why)).await.unwrap_or(ui::DeadProxyChoice::Quit) {
+                ui::DeadProxyChoice::Retry => continue,
+                ui::DeadProxyChoice::OpenBlocked => {
+                    log::warn!("opening the browser with all traffic blocked, as chosen");
+                    break status;
+                }
+                ui::DeadProxyChoice::Quit => {
+                    quit = true;
+                    break status;
+                }
+            }
+        };
+        if quit {
+            log::info!("browser not started: the proxy is not usable (strict proxy-only mode)");
+            control.stop();
+            core.shutdown();
+            return Ok(3);
+        }
+        if active.connected && status != core::Status::Connected {
+            log::warn!("the proxy is not ready; the browser opens with all traffic blocked until it answers");
+        }
         let env = core.env();
         core.set_launch_env(env.clone());
         core.reset_extension_seen();
 
-        let session = ext::Session { port: control.port(), token: token.clone(), event: format!("mesaved:{}", &ext::random_token()[..32]), env: env.clone() };
+        let session = ext::Session { port: control.port(), token: token.clone(), event: format!("mesaved:{}", &ext::random_token()[..32]), env: env.clone(), proxied: status != core::Status::Direct };
         let xpi = ext::build_xpi(&session)?;
-        let settings = profile::LaunchSettings { relay_port: core.bridge.port(), env: env.clone(), webrtc_disabled: active.webrtc_disabled };
+        let settings = profile::LaunchSettings { relay_port: core.bridge.port(), control_port: control.port(), env: env.clone(), webrtc_disabled: active.webrtc_disabled };
         profile::write_profile(&dir, &settings, &xpi).map_err(|e| format!("cannot prepare the profile in {}: {e}", dir.display()))?;
         if let Err(e) = browser::write_session_file(&dir, control.port(), &token) {
             log::warn!("cannot write the session file: {e}");
@@ -184,7 +239,7 @@ async fn supervise(runtime: Runtime, opts: Options) -> Result<(), String> {
     log::info!("browser closed; stopping the relay and the control API");
     control.stop();
     core.shutdown();
-    Ok(())
+    Ok(0)
 }
 
 fn run_browser(opts: Options, force_update: bool) -> i32 {
@@ -231,7 +286,7 @@ fn run_browser(opts: Options, force_update: bool) -> i32 {
     let result = rt.block_on(supervise(runtime, opts));
     rt.shutdown_timeout(Duration::from_secs(2));
     match result {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(e) => {
             ui::show_error("MeSaved", &e);
             1
@@ -288,6 +343,26 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn strict_mode_gates_the_launch_on_a_working_proxy() {
+        use crate::core::{GeckoProfile, Status};
+        let proxied = GeckoProfile { connected: true, ..GeckoProfile::named("Shop TR") };
+        assert!(proxied.strict_proxy_only, "on by default");
+        assert!(!needs_confirmation(&proxied, Status::Connected));
+        assert!(needs_confirmation(&proxied, Status::Blocked));
+        assert!(needs_confirmation(&proxied, Status::Connecting));
+        // Strict mode off: the browser may open, with traffic blocked by the relay.
+        let relaxed = GeckoProfile { strict_proxy_only: false, ..proxied.clone() };
+        assert!(!needs_confirmation(&relaxed, Status::Blocked));
+        // No proxy wanted: nothing to gate.
+        assert!(!needs_confirmation(&GeckoProfile::named("local"), Status::Direct));
+
+        let text = ui::dead_proxy_text("Shop TR", "No working proxy");
+        assert!(text.contains("Shop TR") && text.contains("No working proxy") && text.contains("Strict proxy-only mode"), "{text}");
+        assert_eq!(parse_options(&args(&["--open-blocked"])).unwrap().open_blocked, true);
+        assert_eq!(parse_options(&args(&[])).unwrap().open_blocked, false);
     }
 
     #[test]

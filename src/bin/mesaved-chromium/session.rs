@@ -199,11 +199,36 @@ impl SessionManager {
                 }
             }
         }
-        let Some((bridge, geo, cand)) = chosen else {
-            return Err(format!(
-                "Proxy check failed, browser not started (prevents leaking your real network). {}",
-                failures.join(" | ")
-            ));
+        let (bridge, geo, cand) = match chosen {
+            Some(found) => found,
+            // Strict proxy-only mode (the default): a dead proxy stops the launch.
+            None if p.strict_proxy_only => {
+                return Err(format!(
+                    "Proxy check failed, browser not started (Strict proxy-only mode). {}",
+                    failures.join(" | ")
+                ));
+            }
+            // Strict mode off: open anyway, still wired to the proxy and
+            // nothing else. Pages fail until the proxy answers; nothing is
+            // ever sent around it.
+            None => {
+                let cand = req.candidates.iter().find(|c| c.proxy.is_some()).ok_or("No proxy to use for this location.")?;
+                stage("Starting local proxy relay (proxy not answering)…");
+                let bridge = Bridge::start(cand.proxy.clone()).await.map_err(|e| format!("Cannot start proxy relay: {e}"))?;
+                let upstream = format!("{} [{}]", bridge.upstream_label(), cand.label);
+                self.update(&id, |s| {
+                    s.relay = Some(bridge.addr());
+                    s.upstream = upstream.clone();
+                    s.stats = Some(bridge.stats.clone());
+                });
+                warnings.push(format!(
+                    "The proxy did not answer the pre-launch check ({}). Opened anyway because Strict proxy-only mode is off: \
+                     pages will show proxy errors until it works, and the manual region is used. Traffic still cannot leave any other way.",
+                    failures.join(" | ")
+                ));
+                failures.clear();
+                (Some(bridge), None, cand)
+            }
         };
         if !failures.is_empty() {
             warnings.push(format!("Skipped {} unreachable proxy(s) before connecting.", failures.len()));
@@ -242,7 +267,7 @@ impl SessionManager {
         let helper_dir = udd.join("MeSavedHelper");
         let hcfg = HelperConfig::from_region(&region).with_workers(p.sync_workers);
         helper_ext::write(&helper_dir, &hcfg).map_err(|e| format!("Cannot write helper extension: {e}"))?;
-        browser::prepare_profile(&udd, &p.name, &region, hcfg.geolocation.is_some()).map_err(|e| format!("Cannot prepare profile: {e}"))?;
+        browser::prepare_profile(&udd, &p.name, &region, hcfg.geolocation.is_some(), bridge.is_some()).map_err(|e| format!("Cannot prepare profile: {e}"))?;
 
         if req.browser.kind.is_branded_chrome() && req.browser.major_version().unwrap_or(999) >= 137 {
             warnings.push(

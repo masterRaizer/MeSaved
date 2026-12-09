@@ -46,13 +46,17 @@ pub struct GeckoProfile {
     pub location: Location,
     pub sync_workers: bool,
     pub webrtc_disabled: bool,
+    /// Strict proxy-only mode: when this profile's saved proxy does not
+    /// answer at start-up, do not open the browser without asking. (Traffic
+    /// is confined to the proxy in either case.)
+    pub strict_proxy_only: bool,
     /// Region of the last successful connection.
     pub last_geo: Option<GeoInfo>,
 }
 
 impl Default for GeckoProfile {
     fn default() -> Self {
-        GeckoProfile { name: DEFAULT_PROFILE.into(), connected: false, location: Location::Recommended, sync_workers: true, webrtc_disabled: false, last_geo: None }
+        GeckoProfile { name: DEFAULT_PROFILE.into(), connected: false, location: Location::Recommended, sync_workers: true, webrtc_disabled: false, strict_proxy_only: true, last_geo: None }
     }
 }
 
@@ -436,8 +440,10 @@ impl Core {
     /// Decide the route for the active profile before the browser starts:
     /// reconnect when its toggle was on, otherwise go direct. Returns once
     /// the connection settled or `timeout` passed (the kill switch stays on
-    /// while a slow connect finishes in the background).
-    pub async fn initial_route(self: &Arc<Self>, timeout: Duration) {
+    /// while a slow connect finishes in the background). The returned status
+    /// is `Direct`, `Connected`, or — when the proxy did not come up —
+    /// `Blocked` / `Connecting`; the relay passes nothing in the last two.
+    pub async fn initial_route(self: &Arc<Self>, timeout: Duration) -> Status {
         let profile = self.active_profile();
         {
             let mut inner = self.lock();
@@ -447,7 +453,7 @@ impl Core {
         }
         if !profile.connected {
             self.disconnect();
-            return;
+            return Status::Direct;
         }
         let mut rx = self.subscribe();
         self.connect(profile.location.clone());
@@ -462,8 +468,14 @@ impl Core {
             }
         };
         if tokio::time::timeout(timeout, settled).await.is_err() {
-            log::warn!("still connecting after {timeout:?}; starting the browser with traffic blocked");
+            log::warn!("still connecting after {timeout:?}; traffic stays blocked until the proxy answers");
         }
+        self.status()
+    }
+
+    /// Why the last connect did not succeed (empty while connecting or connected).
+    pub fn connection_message(&self) -> String {
+        self.lock().message.clone()
     }
 
     // ------------------------------------------------------------------ pool
@@ -567,10 +579,13 @@ impl Core {
 
     // -------------------------------------------------------------- settings
 
-    pub fn set_settings(&self, sync_workers: Option<bool>, webrtc_disabled: Option<bool>) {
+    pub fn set_settings(&self, sync_workers: Option<bool>, webrtc_disabled: Option<bool>, strict_proxy_only: Option<bool>) {
         {
             let mut inner = self.lock();
             let p = inner.cfg.profile_mut();
+            if let Some(v) = strict_proxy_only {
+                p.strict_proxy_only = v;
+            }
             if let Some(v) = sync_workers {
                 p.sync_workers = v;
             }
@@ -735,6 +750,7 @@ impl Core {
             "settings": {
                 "sync_workers": profile.sync_workers,
                 "webrtc_disabled": profile.webrtc_disabled,
+                "strict_proxy_only": profile.strict_proxy_only,
                 "default_scheme": cfg.default_scheme.scheme(),
             },
             "proxies": proxies,
@@ -927,6 +943,32 @@ mod tests {
         assert_eq!(core.bridge.upstream(), Upstream::Blocked);
     }
 
+    /// What the supervisor's launch gate sees: a saved proxy that is dead at
+    /// start-up settles as `Blocked` (never `Direct`), with the reason.
+    #[tokio::test]
+    async fn a_dead_saved_proxy_is_reported_at_start_up_and_stays_blocked() {
+        let core = core_with("down:p@10.0.0.9:8080").await;
+        let id = core.state_json()["proxies"][0]["id"].as_str().unwrap().to_string();
+        core.connect(Location::Proxy(id));
+        wait_until(&core, "blocked", |c| c.status() == Status::Blocked).await;
+        assert!(core.active_profile().connected, "the toggle stays on: the next start must not go direct");
+
+        // Next start of the same profile.
+        let status = core.initial_route(Duration::from_secs(5)).await;
+        assert_eq!(status, Status::Blocked);
+        assert_eq!(core.bridge.upstream(), Upstream::Blocked);
+        assert!(core.connection_message().contains("No working proxy"), "{}", core.connection_message());
+        assert!(core.active_profile().strict_proxy_only);
+
+        // A working proxy settles as Connected; no proxy at all as Direct.
+        let ok = core_with("tr:p@10.0.0.1:8080").await;
+        ok.connect(Location::Recommended);
+        wait_until(&ok, "connect", |c| c.status() == Status::Connected).await;
+        assert_eq!(ok.initial_route(Duration::from_secs(5)).await, Status::Connected);
+        ok.disconnect();
+        assert_eq!(ok.initial_route(Duration::from_secs(5)).await, Status::Direct);
+    }
+
     #[tokio::test]
     async fn removing_the_exit_in_use_never_falls_back_to_direct() {
         let core = core_with("tr:p@10.0.0.1:8080").await;
@@ -968,8 +1010,12 @@ mod tests {
         assert_eq!(core.take_pending_profile(), None);
         core.activate_profile("Shop TR").unwrap();
         assert_eq!(core.bridge.upstream(), Upstream::Blocked);
-        core.set_settings(Some(false), Some(true));
+        assert_eq!(core.state_json()["settings"]["strict_proxy_only"], true, "strict mode is on by default");
+        core.set_settings(Some(false), Some(true), Some(false));
+        assert_eq!(core.state_json()["settings"]["strict_proxy_only"], false);
+        core.set_settings(None, None, Some(true));
         let st = core.state_json();
+        assert_eq!(st["settings"]["strict_proxy_only"], true);
         assert_eq!(st["profile"], "Shop TR");
         assert_eq!(st["settings"]["sync_workers"], false);
         assert_eq!(st["settings"]["webrtc_disabled"], true);

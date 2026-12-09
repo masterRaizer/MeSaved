@@ -7,6 +7,8 @@
 //     to every open page and to pages opened later;
 //   * rewrites Accept-Language when the region changed after launch;
 //   * applies the WebRTC policy and the optional full WebRTC switch;
+//   * keeps pages away from this computer and the local network while a
+//     proxy is active, and away from the control API at all times;
 //   * shows the exit country on the toolbar button.
 "use strict";
 
@@ -21,6 +23,84 @@ let windowRequests = null;
 let failures = 0;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ------------------------------------------------------- local-network guard
+// Registered before anything else so no early request slips past it.
+//
+// Loopback, private (RFC 1918), link-local and unique-local destinations are
+// cancelled for every page, frame, worker and subresource while a proxy
+// carries the traffic (and while the route is still unknown). The relay
+// refuses the same destinations; this rule stops them one step earlier and
+// covers the one loopback address the browser does not send to the relay:
+// the supervisor's control API, which only this extension may talk to, on any
+// route.
+const OWN_ORIGIN = browser.runtime.getURL("");
+
+function privateV4(a, b) {
+  return a === 0 || a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || a === 255;
+}
+
+// `host` is URL.hostname: lower case, IPv4 already in dotted decimal (the URL
+// parser normalises 2130706433, 0x7f.1 and friends), IPv6 in brackets.
+function isPrivateHost(host) {
+  if (!host) return true;
+  let h = host.endsWith(".") ? host.slice(0, -1) : host;
+  if (h === "localhost" || h.endsWith(".localhost") || h === "localhost.localdomain" || h === "ip6-localhost" || h === "ip6-loopback") return true;
+  if (h.startsWith("[")) {
+    h = h.slice(1, -1).split("%")[0];
+    if (h === "::1" || h === "::") return true;
+    const first = parseInt(h.split(":")[0] || "0", 16);
+    if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80) return true;
+    // IPv4 carried inside IPv6: mapped (::ffff:a.b.c.d), compatible (::a.b.c.d), NAT64 (64:ff9b::/96).
+    const m = /^(?:::ffff:|::|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
+    if (m) {
+      const hi = parseInt(m[1], 16);
+      return privateV4(hi >> 8, hi & 0xff);
+    }
+    const d = /^(?:::ffff:|::|64:ff9b::)(\d+)\.(\d+)\.\d+\.\d+$/.exec(h);
+    return !!d && privateV4(Number(d[1]), Number(d[2]));
+  }
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  return !!v4 && privateV4(Number(v4[1]), Number(v4[2]));
+}
+
+const isLoopbackHost = (host) => {
+  const h = host.endsWith(".") ? host.slice(0, -1) : host;
+  return h === "localhost" || h.endsWith(".localhost") || h === "[::1]" || /^127\./.test(h) || /^\[::ffff:7f[0-9a-f]{2}:/.test(h) || h === "0.0.0.0" || h === "[::]";
+};
+
+// True while requests may leave through a proxy (or the route is not known yet).
+function proxyActive() {
+  if (STATE) return STATE.connection.status !== "direct";
+  if (SESSION) return SESSION.proxied !== false;
+  return true;
+}
+
+function guardLocalNetwork(details) {
+  let url;
+  try {
+    url = new URL(details.url);
+  } catch (_) {
+    return {};
+  }
+  const host = url.hostname;
+  if (!isPrivateHost(host)) return {};
+  const from = details.documentUrl || details.originUrl || "";
+  if (isLoopbackHost(host)) {
+    const port = Number(url.port || (url.protocol === "https:" || url.protocol === "wss:" ? 443 : 80));
+    // The control API: this extension's own pages only, whatever the route.
+    if (!SESSION || port === SESSION.port) {
+      return from.startsWith(OWN_ORIGIN) ? {} : { cancel: true };
+    }
+  }
+  if (!proxyActive()) return {};
+  // A local address typed into the address bar goes on to the relay, which
+  // answers with a page that explains the block (nothing is contacted).
+  if (details.type === "main_frame") return {};
+  return { cancel: true };
+}
+
+browser.webRequest.onBeforeRequest.addListener(guardLocalNetwork, { urls: ["<all_urls>", "ws://*/*", "wss://*/*"] }, ["blocking"]);
 
 async function loadSession() {
   const res = await fetch(browser.runtime.getURL("session.json"));

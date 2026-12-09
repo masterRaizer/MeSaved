@@ -168,6 +168,7 @@ async fn serve(listener: TcpListener, results: Results) {
                     "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; worker-src 'self'\r\n",
                     PAGE_HTML.into(),
                 ),
+                (_, "/probe.html") => ("200 OK", "text/html; charset=utf-8", "", PROBE_HTML.into()),
                 (_, "/env.js") => ("200 OK", js, "", ENV_JS.into()),
                 (_, "/lib.js") => ("200 OK", js, "", "self.LIB_OK = true;".into()),
                 (_, "/mod-lib.js") => ("200 OK", js, "", "export const tag = 'module-ok';".into()),
@@ -187,6 +188,30 @@ async fn serve(listener: TcpListener, results: Results) {
         });
     }
 }
+
+/// A page (served through the proxy) that tries every ordinary way a site
+/// has to reach this machine or the local network. Ports come in the hash:
+/// `#<probe port>,<relay port>`.
+const PROBE_HTML: &str = r#"<!doctype html><meta charset="utf-8"><title>MeSaved probe</title><script>
+(async () => {
+  const [P, RELAY] = location.hash.slice(1).split(",");
+  const out = {};
+  const attempt = (name, p) => Promise.race([p, new Promise((_, no) => setTimeout(() => no("timeout"), 4000))]).then(() => { out[name] = "answered"; }, (e) => { out[name] = "failed"; });
+  const img = (url) => new Promise((ok, no) => { const i = new Image(); i.onload = ok; i.onerror = no; i.src = url; });
+  const ws = (url) => new Promise((ok, no) => { const w = new WebSocket(url); w.onopen = ok; w.onerror = no; });
+  await Promise.all([
+    attempt("fetch 127.0.0.1", fetch(`http://127.0.0.1:${P}/a`, { mode: "no-cors" })),
+    attempt("fetch localhost", fetch(`http://localhost:${P}/b`, { mode: "no-cors" })),
+    attempt("fetch 192.168.1.1", fetch(`http://192.168.1.1:${P}/c`, { mode: "no-cors" })),
+    attempt("fetch [::1]", fetch(`http://[::1]:${P}/d`, { mode: "no-cors" })),
+    attempt("fetch 10.0.0.1", fetch(`http://10.0.0.1:${P}/e`, { mode: "no-cors" })),
+    attempt("image 127.0.0.1", img(`http://127.0.0.1:${P}/f.png`)),
+    attempt("websocket 127.0.0.1", ws(`ws://127.0.0.1:${P}/g`)),
+    attempt("fetch relay port", fetch(`http://127.0.0.1:${RELAY}/`, { mode: "no-cors" })),
+  ]);
+  await fetch("/result?page=probe", { method: "POST", body: JSON.stringify(out) });
+})();
+</script>"#;
 
 fn count_page_load(results: &Results) -> bool {
     let mut r = results.lock().unwrap();
@@ -221,7 +246,7 @@ async fn run_browser_with(chrome: &PathBuf, workers: bool, missed_shim: bool) ->
         m.as_object_mut().unwrap().remove("content_scripts");
         std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
     }
-    browser::prepare_profile(&udd, "e2e", &region, true).unwrap();
+    browser::prepare_profile(&udd, "e2e", &region, true, false).unwrap();
     let spec = LaunchSpec {
         exe: chrome.clone(),
         kind: BrowserKind::Chromium,
@@ -359,4 +384,89 @@ async fn e2e_page_that_missed_the_shim_is_reloaded_once() {
     // worker: no reload loop even though this (crippled) helper can never
     // fix the page.
     assert_eq!(hits, 3, "expected exactly one reload");
+}
+
+/// Launch a proxied profile (relay → authenticated SOCKS5 test upstream) on
+/// the probe page and return what the page reported plus how many
+/// connections reached the local "victim" server.
+async fn run_probe(chrome: &PathBuf, guard: bool) -> (Value, u64, u64) {
+    use mesaved::config::{ProxyConfig, ProxyKind};
+    use mesaved::proxy::{fixtures, Bridge, RelayOptions};
+    use std::sync::atomic::Ordering;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap().port();
+    let results: Results = Arc::new(Mutex::new(HashMap::new()));
+    let server = tokio::spawn(serve(listener, results.clone()));
+    let (victim, hits) = fixtures::counting_origin("local-service").await.unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let upstream = fixtures::socks5_server("qa", "secret", seen.clone()).await.unwrap();
+    let up = ProxyConfig::parse(&format!("socks5://qa:secret@{upstream}"), ProxyKind::Socks5).unwrap();
+    let relay = Bridge::start_with(Some(up), RelayOptions { block_private_destinations: guard, ..Default::default() }).await.unwrap();
+
+    let udd = std::env::temp_dir().join(format!("mesaved-e2e-{}", mesaved::config::new_id()));
+    std::fs::create_dir_all(&udd).unwrap();
+    let region = RegionSettings { timezone: TARGET_TZ.into(), locale: "tr-TR".into(), latitude: 41.0082, longitude: 28.9784, accuracy: 50.0 };
+    let helper = helper_ext::write(&udd.join("MeSavedHelper"), &HelperConfig::from_region(&region)).unwrap();
+    browser::prepare_profile(&udd, "e2e", &region, true, true).unwrap();
+    browser::verify_strict_egress_prefs(&udd).unwrap();
+    let spec = LaunchSpec {
+        exe: chrome.clone(),
+        kind: BrowserKind::Chromium,
+        user_data_dir: udd.clone(),
+        relay: Some(relay.addr()),
+        region,
+        extension_dirs: vec![helper],
+        // The name exists only behind the upstream: loading it proves remote DNS.
+        start_url: Some(format!("http://shop.mesaved.test:{site}/probe.html#{},{}", victim.port(), relay.port())),
+    };
+    let mut args = browser::build_args(&spec);
+    browser::verify_strict_egress_args(&args, relay.addr()).unwrap();
+    let url = args.pop().unwrap();
+    // Test-only switches: no display, root user. The proxy switches stay exactly as MeSaved sets them.
+    args.extend(["--headless=new", "--no-sandbox", "--disable-gpu"].map(String::from));
+    args.push(url);
+    let mut cmd = std::process::Command::new(chrome);
+    cmd.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    for (k, v) in browser::build_env(&spec) {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("start chromium");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !results.lock().unwrap().contains_key("probe") && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    browser::terminate_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&udd);
+    let report = results.lock().unwrap().get("probe").cloned().unwrap_or(Value::Null);
+    assert!(seen.lock().unwrap().iter().any(|h| h == "shop.mesaved.test"), "the page was not loaded through the upstream: {:?}", seen.lock().unwrap());
+    (report, hits.load(Ordering::SeqCst), relay.stats.blocked.load(Ordering::Relaxed))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a Chromium binary: set MESAVED_TEST_CHROME"]
+async fn e2e_proxied_page_cannot_reach_this_machine_or_the_lan() {
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("MESAVED_TEST_CHROME not set — skipping");
+        return;
+    };
+    let (report, hits, refused) = run_probe(&chrome, true).await;
+    println!("probe page: {report}\nconnections to the local service: {hits}, refused by the relay: {refused}");
+    assert!(report.is_object(), "the probe page did not report");
+    assert_eq!(hits, 0, "a web page reached a service on this machine");
+    // `<-loopback>` sent the loopback attempts to the relay, which refused them.
+    assert!(refused >= 5, "only {refused} probes arrived at the relay: did some bypass the proxy?");
+
+    // The same page with only the relay's guard switched off: the (test)
+    // upstream forwards everything to this machine, so the probes land. This
+    // shows the first run was stopped by the guard, not by luck.
+    let (report, hits, refused) = run_probe(&chrome, false).await;
+    println!("control run without the guard: {report}\nconnections to the local service: {hits}");
+    // One refusal remains on every route: the relay never connects to itself.
+    assert_eq!(refused, 1, "with the guard off only the probe of the relay's own port is refused");
+    assert!(hits >= 1, "control run: the probes should reach the local service when the guard is off");
 }

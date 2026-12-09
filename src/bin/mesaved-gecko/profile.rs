@@ -122,6 +122,9 @@ pub fn firefox_accept_language(languages: &[String]) -> String {
 #[derive(Debug, Clone)]
 pub struct LaunchSettings {
     pub relay_port: u16,
+    /// The supervisor's control API: the only loopback address that is not
+    /// sent to the relay (the toolbar extension talks to it directly).
+    pub control_port: u16,
     pub env: Env,
     pub webrtc_disabled: bool,
 }
@@ -186,10 +189,14 @@ pub fn user_js(s: &LaunchSettings, first_run: bool) -> String {
     pref("network.proxy.socks", st("127.0.0.1"));
     pref("network.proxy.socks_port", i(port));
     pref("network.proxy.socks_version", i(5));
-    pref("network.proxy.share_proxy_settings", b(false));
-    pref("network.proxy.no_proxies_on", st(""));
-    // Loopback stays direct so the toolbar extension can reach the supervisor.
-    pref("network.proxy.allow_hijacking_localhost", b(false));
+    pref("network.proxy.share_proxy_settings", b(true));
+    // Loopback is proxied like everything else, so a page that probes
+    // 127.0.0.1 / localhost meets the relay (which refuses local-network
+    // destinations while a proxy is active). The one exception is the
+    // supervisor's control API, which the toolbar extension reaches directly;
+    // the extension itself keeps pages away from that port.
+    pref("network.proxy.allow_hijacking_localhost", b(true));
+    pref("network.proxy.no_proxies_on", st(&format!("127.0.0.1:{}", s.control_port)));
     // Never fall back to a direct connection when the relay refuses.
     pref("network.proxy.failover_direct", b(false));
     pref("network.proxy.allow_bypass", b(false));
@@ -204,6 +211,8 @@ pub fn user_js(s: &LaunchSettings, first_run: bool) -> String {
     pref("network.trr.mode", i(5));
     pref("network.trr.uri", st(""));
     pref("network.dns.native_https_query", b(false));
+    // No AAAA lookups or IPv6 connections next to an IPv4-only proxy.
+    pref("network.dns.disableIPv6", b(true));
     pref("network.predictor.enabled", b(false));
     pref("network.prefetch-next", b(false));
     pref("network.http.speculative-parallel-limit", i(0));
@@ -212,8 +221,13 @@ pub fn user_js(s: &LaunchSettings, first_run: bool) -> String {
     // These services probe the network with the system resolver.
     pref("network.connectivity-service.enabled", b(false));
     pref("network.captive-portal-service.enabled", b(false));
+    // The push service keeps a background connection of its own.
+    pref("dom.push.enabled", b(false));
+    pref("dom.push.connection.enabled", b(false));
     // QUIC is UDP and cannot ride an HTTP proxy.
     pref("network.http.http3.enable", b(false));
+    // `file://///server/share` would make Windows open an SMB connection.
+    pref("network.file.disable_unc_paths", b(true));
 
     // --- WebRTC: no host candidates, nothing outside the proxy.
     pref("media.peerconnection.ice.proxy_only_if_behind_proxy", b(true));
@@ -435,6 +449,83 @@ pub fn user_content_css() -> String {
     )
 }
 
+/// The preferences that keep every byte inside the relay, with the value
+/// each must have. `{relay}` / `{control}` stand for the two session ports.
+pub const STRICT_EGRESS_PREFS: [(&str, &str); 31] = [
+    ("network.proxy.type", "1"),
+    ("network.proxy.http", "\"127.0.0.1\""),
+    ("network.proxy.http_port", "{relay}"),
+    ("network.proxy.ssl", "\"127.0.0.1\""),
+    ("network.proxy.ssl_port", "{relay}"),
+    ("network.proxy.socks", "\"127.0.0.1\""),
+    ("network.proxy.socks_port", "{relay}"),
+    ("network.proxy.socks_version", "5"),
+    ("network.proxy.share_proxy_settings", "true"),
+    ("network.proxy.failover_direct", "false"),
+    ("network.proxy.allow_bypass", "false"),
+    ("network.proxy.allow_hijacking_localhost", "true"),
+    ("network.proxy.no_proxies_on", "\"127.0.0.1:{control}\""),
+    ("network.proxy.socks_remote_dns", "true"),
+    ("network.trr.mode", "5"),
+    ("network.dns.disableIPv6", "true"),
+    ("network.dns.disablePrefetch", "true"),
+    ("network.prefetch-next", "false"),
+    ("network.predictor.enabled", "false"),
+    ("network.http.speculative-parallel-limit", "0"),
+    ("network.http.http3.enable", "false"),
+    ("network.captive-portal-service.enabled", "false"),
+    ("network.connectivity-service.enabled", "false"),
+    ("network.file.disable_unc_paths", "true"),
+    ("dom.push.enabled", "false"),
+    ("app.update.auto", "false"),
+    ("media.peerconnection.ice.proxy_only_if_behind_proxy", "true"),
+    ("media.peerconnection.ice.default_address_only", "true"),
+    ("media.peerconnection.ice.no_host", "true"),
+    ("dom.webdriver.enabled", "false"),
+    ("devtools.debugger.remote-enabled", "false"),
+];
+
+/// Check a generated `user.js` against [`STRICT_EGRESS_PREFS`].
+pub fn verify_strict_egress(user_js: &str, relay_port: u16, control_port: u16) -> Result<String, String> {
+    for (name, value) in STRICT_EGRESS_PREFS {
+        let value = value.replace("{relay}", &relay_port.to_string()).replace("{control}", &control_port.to_string());
+        let line = format!("user_pref(\"{name}\", {value});");
+        if !user_js.lines().any(|l| l == line) {
+            return Err(format!("user.js is missing {line}"));
+        }
+        let key = format!("user_pref(\"{name}\", ");
+        if user_js.lines().filter(|l| l.starts_with(&key)).count() != 1 {
+            return Err(format!("{name} is set more than once"));
+        }
+    }
+    Ok(format!(
+        "{} prefs: manual proxy only (failover_direct=false), loopback through the relay except 127.0.0.1:{control_port}, remote DNS, TRR off (mode 5), IPv6 off, HTTP/3 off, no prefetch / speculative connections, captive-portal + connectivity + push services off, WebRTC proxy-only",
+        STRICT_EGRESS_PREFS.len()
+    ))
+}
+
+/// Policies that back the same settings up at the browser level.
+pub fn verify_strict_policies(policies_json: &str) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(policies_json).map_err(|e| format!("policies.json is not valid JSON: {e}"))?;
+    let p = &v["policies"];
+    let expect = [
+        ("DisableAppUpdate", json!(true)),
+        ("CaptivePortal", json!(false)),
+        ("NetworkPrediction", json!(false)),
+        ("DisableTelemetry", json!(true)),
+        ("DisableFirefoxStudies", json!(true)),
+    ];
+    for (key, want) in &expect {
+        if &p[*key] != want {
+            return Err(format!("policy {key} is {} (expected {want})", p[*key]));
+        }
+    }
+    if p["DNSOverHTTPS"]["Enabled"] != false || p["DNSOverHTTPS"]["Locked"] != true {
+        return Err("policy DNSOverHTTPS is not locked off".into());
+    }
+    Ok("app updates, captive-portal checks, network prediction, telemetry and studies off; DNS over HTTPS locked off".into())
+}
+
 /// `distribution/policies.json`: no telemetry, Pocket, accounts, studies or
 /// update prompts; the bundled extension may run in private windows.
 pub fn policies_json() -> String {
@@ -445,6 +536,9 @@ pub fn policies_json() -> String {
             "DisablePocket": true,
             "DisableFirefoxAccounts": true,
             "DisableAppUpdate": true,
+            "CaptivePortal": false,
+            "NetworkPrediction": false,
+            "DNSOverHTTPS": { "Enabled": false, "Locked": true },
             "DisableDefaultBrowserAgent": true,
             "DontCheckDefaultBrowser": true,
             "DisableProfileImport": true,
@@ -541,7 +635,7 @@ mod tests {
     }
 
     fn settings() -> LaunchSettings {
-        LaunchSettings { relay_port: 49152, env: Env::for_geo(&tr(), true), webrtc_disabled: false }
+        LaunchSettings { relay_port: 49152, control_port: 49153, env: Env::for_geo(&tr(), true), webrtc_disabled: false }
     }
 
     fn pref_value<'a>(js: &'a str, name: &str) -> Option<&'a str> {
@@ -561,7 +655,45 @@ mod tests {
         }
         assert_eq!(pref_value(&js, "network.proxy.socks_version"), Some("5"));
         assert_eq!(pref_value(&js, "network.proxy.failover_direct"), Some("false"));
-        assert_eq!(pref_value(&js, "network.proxy.allow_hijacking_localhost"), Some("false"));
+        // Loopback goes to the relay too; only the control API is exempt.
+        assert_eq!(pref_value(&js, "network.proxy.allow_hijacking_localhost"), Some("true"));
+        assert_eq!(pref_value(&js, "network.proxy.no_proxies_on"), Some("\"127.0.0.1:49153\""));
+    }
+
+    #[test]
+    fn user_js_has_every_strict_egress_pref() {
+        let js = user_js(&settings(), true);
+        let report = verify_strict_egress(&js, 49152, 49153).unwrap();
+        assert!(report.contains("failover_direct=false"), "{report}");
+        for (name, value) in [
+            ("network.proxy.failover_direct", "false"),
+            ("network.proxy.share_proxy_settings", "true"),
+            ("network.http.http3.enable", "false"),
+            ("network.trr.mode", "5"),
+            ("network.dns.disableIPv6", "true"),
+            ("network.prefetch-next", "false"),
+            ("network.predictor.enabled", "false"),
+            ("network.http.speculative-parallel-limit", "0"),
+            ("network.captive-portal-service.enabled", "false"),
+            ("network.connectivity-service.enabled", "false"),
+            ("dom.push.enabled", "false"),
+            ("app.update.auto", "false"),
+        ] {
+            assert_eq!(pref_value(&js, name), Some(value), "{name}");
+        }
+        // A wrong port or a relaxed pref is caught.
+        assert!(verify_strict_egress(&js, 49152, 1).is_err());
+        assert!(verify_strict_egress(&js.replace("\"network.proxy.failover_direct\", false", "\"network.proxy.failover_direct\", true"), 49152, 49153).is_err());
+        assert!(verify_strict_egress(&js.replace("\"network.http.http3.enable\", false", "\"network.http.http3.enable\", true"), 49152, 49153).is_err());
+        // The same holds for a direct-mode launch: the route can change live.
+        let direct = LaunchSettings { relay_port: 7, control_port: 8, env: Env::direct(true), webrtc_disabled: true };
+        verify_strict_egress(&user_js(&direct, false), 7, 8).unwrap();
+    }
+
+    #[test]
+    fn policies_back_the_strict_settings_up() {
+        verify_strict_policies(&policies_json()).unwrap();
+        assert!(verify_strict_policies(&policies_json().replace("\"CaptivePortal\": false", "\"CaptivePortal\": true")).is_err());
     }
 
     #[test]
@@ -602,7 +734,7 @@ mod tests {
         assert_eq!(pref_value(&js, "geo.provider.ms-windows-location"), Some("false"));
 
         // Direct connection: nothing spoofed, and the real position is never auto-shared.
-        let direct = LaunchSettings { relay_port: 1, env: Env::direct(true), webrtc_disabled: false };
+        let direct = LaunchSettings { relay_port: 1, control_port: 2, env: Env::direct(true), webrtc_disabled: false };
         let js = user_js(&direct, true);
         assert_eq!(pref_value(&js, "intl.accept_languages"), Some("\"en-US,en\""));
         assert_eq!(pref_value(&js, "permissions.default.geo"), Some("0"));

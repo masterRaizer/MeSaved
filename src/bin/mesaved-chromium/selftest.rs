@@ -65,6 +65,12 @@ pub fn run() -> i32 {
     // 4. Launch arguments
     rep.check("clean launch arguments", check_args());
 
+    // 5. Strict proxy-only egress: switches, profile settings, kill switch, local-network guard
+    rep.check("strict egress switches", check_strict_args());
+    rep.check("strict egress profile settings", check_strict_prefs());
+    rep.check("kill switch (no direct fallback)", check_scenarios(mesaved::proxy::fixtures::verify_fail_closed));
+    rep.check("local-network probe guard", check_scenarios(mesaved::proxy::fixtures::verify_private_guard));
+
     // 5. Relay
     rep.check("proxy relay startup & forwarding", check_relay());
 
@@ -143,6 +149,55 @@ fn check_args() -> Result<String, String> {
         }
     }
     Ok(format!("{} args, no automation/remote-debugging switches, DNS + WebRTC leak flags present", args.len()))
+}
+
+fn check_strict_args() -> Result<String, String> {
+    let relay = "127.0.0.1:50000".parse().unwrap();
+    let mut verified = String::new();
+    // Branded Chrome adds its own entry to --disable-features: both must hold.
+    for kind in [BrowserKind::Portable, BrowserKind::Chrome] {
+        let spec = LaunchSpec {
+            exe: PathBuf::from("chrome.exe"),
+            kind,
+            user_data_dir: PathBuf::from("profiles/selftest"),
+            relay: Some(relay),
+            region: RegionSettings::default(),
+            extension_dirs: vec![PathBuf::from("helper")],
+            start_url: None,
+        };
+        verified = browser::verify_strict_egress_args(&browser::build_args(&spec), relay)?;
+    }
+    Ok(verified)
+}
+
+fn check_strict_prefs() -> Result<String, String> {
+    let dir = std::env::temp_dir().join(format!("mesaved-selftest-{}", new_id()));
+    let result = browser::prepare_profile(&dir, "self-test", &RegionSettings::default(), true, true)
+        .map_err(|e| e.to_string())
+        .and_then(|_| browser::verify_strict_egress_prefs(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// Run one of the relay scenario suites from `mesaved::proxy::fixtures`.
+fn check_scenarios<F, Fut>(suite: F) -> Result<String, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<String>>>,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
+    let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(40), suite()).await });
+    rt.shutdown_timeout(Duration::from_millis(200));
+    match r {
+        Ok(Ok(lines)) => {
+            for l in &lines {
+                println!("       · {l}");
+            }
+            Ok(format!("{} scenarios verified", lines.len()))
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timed out".into()),
+    }
 }
 
 fn check_relay() -> Result<String, String> {
