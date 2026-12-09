@@ -1350,7 +1350,12 @@ pub mod fixtures {
         let (origin, hits) = counting_origin("direct-target").await?;
         let seen = || hits.load(Ordering::SeqCst);
         let (ip, port) = ("127.0.0.1", origin.port());
-        let open = RelayOptions { block_private_destinations: false, connect_timeout: Duration::from_millis(700) };
+        // The guard is off so that only fail-closed routing protects the target.
+        // Windows reports a refused loopback connection only after about two
+        // seconds of retries, so scenarios that expect "refused" (502) get a
+        // generous deadline; the stalled scenario gets a short one (504).
+        let open = RelayOptions { block_private_destinations: false, connect_timeout: Duration::from_secs(12) };
+        let hasty = RelayOptions { connect_timeout: Duration::from_millis(700), ..open };
         let get = format!("http://{ip}:{port}/probe");
         let connect = format!("{ip}:{port}");
         let v4 = [0x01, 127, 0, 0, 1];
@@ -1359,11 +1364,11 @@ pub mod fixtures {
         for kind in ["socks5", "http", "https"] {
             let up = ProxyConfig::parse(&format!("{kind}://user:pass@127.0.0.1:{}", dead_port().await?), ProxyKind::Http).map_err(io::Error::other)?;
             let relay = Bridge::start_with(Some(up), open).await?;
-            let codes = (
-                http_status_via_relay(relay.addr(), "GET", &get).await?,
-                http_status_via_relay(relay.addr(), "CONNECT", &connect).await?,
-                socks5_reply_via_relay(relay.addr(), &v4, port).await?,
-            );
+            let codes = tokio::try_join!(
+                http_status_via_relay(relay.addr(), "GET", &get),
+                http_status_via_relay(relay.addr(), "CONNECT", &connect),
+                socks5_reply_via_relay(relay.addr(), &v4, port),
+            )?;
             check(codes == (502, 502, 0x05), || format!("dead {kind} upstream: expected 502/502/SOCKS5 0x05, got {codes:?}"))?;
             relay.stop();
         }
@@ -1373,12 +1378,12 @@ pub mod fixtures {
         // 2. Upstream accepts but never answers: bounded wait, then an error.
         let silent = silent_server().await?;
         let up = ProxyConfig::parse(&format!("socks5://{silent}"), ProxyKind::Socks5).map_err(io::Error::other)?;
-        let relay = Bridge::start_with(Some(up), open).await?;
-        let codes = (
-            http_status_via_relay(relay.addr(), "GET", &get).await?,
-            http_status_via_relay(relay.addr(), "CONNECT", &connect).await?,
-            socks5_reply_via_relay(relay.addr(), &v4, port).await?,
-        );
+        let relay = Bridge::start_with(Some(up), hasty).await?;
+        let codes = tokio::try_join!(
+            http_status_via_relay(relay.addr(), "GET", &get),
+            http_status_via_relay(relay.addr(), "CONNECT", &connect),
+            socks5_reply_via_relay(relay.addr(), &v4, port),
+        )?;
         check(codes == (504, 504, 0x04), || format!("stalled upstream: expected 504/504/SOCKS5 0x04, got {codes:?}"))?;
         relay.stop();
         check(seen() == 0, || "a stalled upstream led to a direct connection".into())?;
@@ -1411,11 +1416,11 @@ pub mod fixtures {
         let cut = matches!(tokio::time::timeout(Duration::from_secs(3), held.read(&mut byte)).await, Ok(Ok(0)) | Ok(Err(_)));
         check(cut, || "a tunnel stayed open after its upstream died".into())?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let codes = (
-            http_status_via_relay(relay.addr(), "GET", &get).await?,
-            http_status_via_relay(relay.addr(), "CONNECT", &connect).await?,
-            socks5_reply_via_relay(relay.addr(), &v4, port).await?,
-        );
+        let codes = tokio::try_join!(
+            http_status_via_relay(relay.addr(), "GET", &get),
+            http_status_via_relay(relay.addr(), "CONNECT", &connect),
+            socks5_reply_via_relay(relay.addr(), &v4, port),
+        )?;
         check(codes == (502, 502, 0x05), || format!("after the upstream died: expected 502/502/SOCKS5 0x05, got {codes:?}"))?;
         relay.stop();
         check(seen() == 1, || format!("{} extra connection(s) reached the direct target after the upstream died", seen() - 1))?;

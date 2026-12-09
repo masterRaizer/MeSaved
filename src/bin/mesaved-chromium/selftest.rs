@@ -186,7 +186,7 @@ where
     Fut: std::future::Future<Output = std::io::Result<Vec<String>>>,
 {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
-    let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(40), suite()).await });
+    let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), suite()).await });
     rt.shutdown_timeout(Duration::from_millis(200));
     match r {
         Ok(Ok(lines)) => {

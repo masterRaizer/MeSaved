@@ -175,7 +175,7 @@ where
     F: std::future::Future<Output = Result<String, String>>,
 {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
-    rt.block_on(async { tokio::time::timeout(Duration::from_secs(30), f).await.unwrap_or_else(|_| Err("timed out".into())) })
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(60), f).await.unwrap_or_else(|_| Err("timed out".into())) })
 }
 
 fn check_relay() -> Result<String, String> {
