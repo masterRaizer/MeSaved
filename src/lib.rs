@@ -17,6 +17,7 @@ pub mod icon;
 pub mod locale;
 pub mod locations;
 pub mod logging;
+pub mod process;
 pub mod proxy;
 pub mod secret;
 

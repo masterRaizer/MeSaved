@@ -2,7 +2,7 @@
 // Gecko toolbar extension). One self-contained function with no free
 // variables, so it can be serialised into Web Worker bootstraps.
 //
-//   CFG  = { timezone, locale, languages, geolocation, workers }
+//   CFG  = { timezone, locale, languages, geolocation, workers, live }
 //   BOOT = null on pages, { url, module, alive } inside a bootstrapped worker
 //
 // Returns { update(cfg) } so a host can re-point the already-installed shim
@@ -26,17 +26,34 @@ function mesavedEnv(CFG, BOOT) {
   };
 
   // ------------------------------------------------------------------ timezone
-  const TZ = typeof CFG.timezone === "string" ? CFG.timezone : "";
-  const LOCALE = typeof CFG.locale === "string" && CFG.locale ? CFG.locale : undefined;
+  // Current settings. They are variables (not constants) so `update()` can
+  // re-point an installed shim at another region.
+  let CUR = CFG;
+  let TZ = typeof CFG.timezone === "string" ? CFG.timezone : "";
+  let LOCALE = typeof CFG.locale === "string" && CFG.locale ? CFG.locale : undefined;
   const NDate = Date;
   const NDTF = Intl.DateTimeFormat;
-  let tzValid = false;
+  const zoneOk = (tz) => {
+    try {
+      new NDTF("en-US", { timeZone: tz });
+      return typeof tz === "string" && tz.length > 0;
+    } catch (_) {
+      return false;
+    }
+  };
+  // Zone the engine itself reports (the host zone, or TZ where honoured).
+  let NATIVE_TZ = "";
   try {
-    new NDTF("en-US", { timeZone: TZ });
-    tzValid = TZ.length > 0;
+    NATIVE_TZ = new NDTF().resolvedOptions().timeZone;
   } catch (_) {
-    tzValid = false;
+    /* keep empty */
   }
+  // `live` hosts (the Gecko edition switches proxies while pages are open)
+  // install the wrapper even without a region, pointed at the native zone,
+  // so a later update() can move already-open pages to the new region.
+  if (!zoneOk(TZ) && CFG.live === true && zoneOk(NATIVE_TZ)) TZ = NATIVE_TZ;
+  const tzValid = zoneOk(TZ);
+  let setZone = null;
 
   if (tzValid) {
     const P = NDate.prototype;
@@ -49,17 +66,19 @@ function mesavedEnv(CFG, BOOT) {
     const call = (fn, self, ...a) => Reflect.apply(fn, self, a);
     const tv = (d) => call(nat.getTime, d);
 
-    const partsFmt = new NDTF("en-US", {
-      timeZone: TZ,
-      hourCycle: "h23",
-      era: "short",
-      year: "numeric",
-      month: "numeric",
-      day: "numeric",
-      hour: "numeric",
-      minute: "numeric",
-      second: "numeric",
-    });
+    const makePartsFmt = () =>
+      new NDTF("en-US", {
+        timeZone: TZ,
+        hourCycle: "h23",
+        era: "short",
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "numeric",
+        second: "numeric",
+      });
+    let partsFmt = makePartsFmt();
 
     // Offset of TZ at instant `ms`, in minutes EAST of UTC (e.g. +180 for Istanbul).
     const cache = new Map();
@@ -177,12 +196,22 @@ function mesavedEnv(CFG, BOOT) {
     const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const pad = (n, w = 2) => String(n).padStart(w, "0");
     const yearStr = (y) => (y < 0 ? "-" + pad(-y, 6) : pad(y, 4));
-    let longNameFmt;
-    try {
-      longNameFmt = new NDTF(LOCALE, { timeZone: TZ, timeZoneName: "long" });
-    } catch (_) {
-      longNameFmt = new NDTF("en-US", { timeZone: TZ, timeZoneName: "long" });
-    }
+    const makeLongNameFmt = () => {
+      try {
+        return new NDTF(LOCALE, { timeZone: TZ, timeZoneName: "long" });
+      } catch (_) {
+        return new NDTF("en-US", { timeZone: TZ, timeZoneName: "long" });
+      }
+    };
+    let longNameFmt = makeLongNameFmt();
+    setZone = (tz, locale) => {
+      if (!zoneOk(tz)) return;
+      TZ = tz;
+      LOCALE = typeof locale === "string" && locale ? locale : undefined;
+      partsFmt = makePartsFmt();
+      longNameFmt = makeLongNameFmt();
+      cache.clear();
+    };
     const tzLongName = (t) => {
       const p = longNameFmt.formatToParts(new NDate(t)).find((x) => x.type === "timeZoneName");
       return p ? p.value : TZ;
@@ -309,35 +338,54 @@ function mesavedEnv(CFG, BOOT) {
   }
 
   // ------------------------------------------------------------------ language
-  const LANGS = Array.isArray(CFG.languages) && CFG.languages.length ? CFG.languages.map(String) : LOCALE ? [LOCALE] : null;
-  if (LANGS && globalThis.navigator) {
+  // navigator.language(s) normally already match (--lang / intl.accept_languages);
+  // the getters are only installed when they do not, e.g. after a live switch.
+  let LANGS = null;
+  let frozenLangs = null;
+  const langHooked = { language: false, languages: false };
+  const setLangs = (list, locale) => {
+    const next = Array.isArray(list) && list.length ? list.map(String) : typeof locale === "string" && locale ? [locale] : null;
+    if (!next || !globalThis.navigator) return;
+    LANGS = next;
+    frozenLangs = Object.freeze(next.slice());
     const NavProto = Object.getPrototypeOf(navigator);
-    const frozen = Object.freeze(LANGS.slice());
-    const getter = (name, fn) => {
+    const hook = (name, fn) => {
       try {
         Object.defineProperty(NavProto, name, { get: fn, configurable: true, enumerable: true });
+        langHooked[name] = true;
       } catch (_) {
         /* ignore */
       }
     };
     try {
-      if (navigator.language !== LANGS[0]) {
-        getter("language", { language: function () { return LANGS[0]; } }.language);
+      if (!langHooked.language && navigator.language !== LANGS[0]) {
+        hook("language", { language: function () { return LANGS[0]; } }.language);
       }
       const cur = navigator.languages;
-      if (!cur || Array.prototype.join.call(cur, ",") !== LANGS.join(",")) {
-        getter("languages", { languages: function () { return frozen; } }.languages);
+      if (!langHooked.languages && (!cur || Array.prototype.join.call(cur, ",") !== LANGS.join(","))) {
+        hook("languages", { languages: function () { return frozenLangs; } }.languages);
       }
     } catch (_) {
       /* ignore */
     }
-  }
+  };
+  setLangs(CFG.languages, LOCALE);
 
   // --------------------------------------------------------------- geolocation
-  const G = CFG.geolocation;
-  if (G && Number.isFinite(G.latitude) && Number.isFinite(G.longitude) && globalThis.navigator && navigator.geolocation) {
+  // `null` leaves the browser's own provider alone (Gecko gets its position
+  // from geo.provider.network.url); a point installs the override.
+  let G = null;
+  let geoInstalled = false;
+  const validPoint = (g) => !!g && Number.isFinite(g.latitude) && Number.isFinite(g.longitude);
+  const installGeo = () => {
+    if (geoInstalled || !globalThis.navigator || !navigator.geolocation) return;
+    geoInstalled = true;
     const geo = navigator.geolocation;
     const GeoProto = Object.getPrototypeOf(geo);
+    // Natives are kept for `G === null` (back on the direct connection).
+    const natGet = GeoProto.getCurrentPosition;
+    const natWatch = GeoProto.watchPosition;
+    const natClear = GeoProto.clearWatch;
     const CoordsProto = globalThis.GeolocationCoordinates ? GeolocationCoordinates.prototype : Object.prototype;
     const PosProto = globalThis.GeolocationPosition ? GeolocationPosition.prototype : Object.prototype;
     const ro = (v) => ({ value: v, enumerable: true });
@@ -385,12 +433,14 @@ function mesavedEnv(CFG, BOOT) {
       }
     };
     defineMethod(GeoProto, "getCurrentPosition", function getCurrentPosition(success, error, options) {
+      if (!G) return Reflect.apply(natGet, this, arguments);
       if (typeof success !== "function") throw new TypeError("Failed to execute 'getCurrentPosition' on 'Geolocation': parameter 1 is not of type 'Function'.");
       void error;
       void options;
       deliver(success);
     });
     defineMethod(GeoProto, "watchPosition", function watchPosition(success, error, options) {
+      if (!G) return Reflect.apply(natWatch, this, arguments);
       if (typeof success !== "function") throw new TypeError("Failed to execute 'watchPosition' on 'Geolocation': parameter 1 is not of type 'Function'.");
       void error;
       void options;
@@ -400,12 +450,21 @@ function mesavedEnv(CFG, BOOT) {
       return id;
     });
     defineMethod(GeoProto, "clearWatch", function clearWatch(id) {
-      watches.delete(id);
+      if (!watches.delete(id)) return Reflect.apply(natClear, this, arguments);
     });
-  }
+  };
+  const setGeo = (g) => {
+    if (!validPoint(g)) return;
+    G = g;
+    installGeo();
+  };
+  setGeo(CFG.geolocation);
 
   // ------------------------------------------------------------------- workers
-  if (CFG.workers !== false) {
+  let workersInstalled = false;
+  const installWorkers = () => {
+    if (workersInstalled) return;
+    workersInstalled = true;
     const GS = globalThis;
     const NURL = GS.URL;
     const NBlob = GS.Blob;
@@ -421,7 +480,9 @@ function mesavedEnv(CFG, BOOT) {
       }
     };
     const json = (v) => JSON.stringify(v).replace(/</g, "\\u003c");
-    const CFG_JSON = json(CFG);
+    // Workers are bootstrapped with the settings current at their creation;
+    // a geolocation point is page-only, so it is left out.
+    const cfgJson = () => json(Object.assign({}, CUR, { geolocation: null }));
     const blobURL = (source) => Reflect.apply(createURL, NURL, [new NBlob([source], { type: "text/javascript" })]);
     // Classic workers: shim, then importScripts(real script) — synchronous, so
     // the worker's message queue behaves exactly as without the bootstrap.
@@ -429,7 +490,7 @@ function mesavedEnv(CFG, BOOT) {
     // module) so evaluation order is guaranteed without top-level await,
     // which would drop messages posted before the module finished loading.
     const bootstrap = (url, module, alive) => {
-      const shim = "(" + SHIM_SOURCE + ")(" + CFG_JSON + "," + json({ url, module, alive }) + ");\n";
+      const shim = "(" + SHIM_SOURCE + ")(" + cfgJson() + "," + json({ url, module, alive }) + ");\n";
       if (!module) return blobURL(shim + "importScripts(" + json(url) + ");\n");
       return blobURL("import " + json(blobURL(shim)) + ";\nimport " + json(url) + ";\n");
     };
@@ -567,7 +628,7 @@ function mesavedEnv(CFG, BOOT) {
         construct(target, args, newTarget) {
           const nt = newTarget === W ? target : newTarget;
           const makeNative = () => Reflect.construct(target, args, nt);
-          if (blobStatus === BLOCKED || args.length < 1) return makeNative();
+          if (CUR.workers === false || blobStatus === BLOCKED || args.length < 1) return makeNative();
           let url = null;
           try {
             url = new NURL(String(args[0]), baseHref()).href;
@@ -666,5 +727,21 @@ function mesavedEnv(CFG, BOOT) {
         /* keep the native location */
       }
     }
-  }
+  };
+  if (CFG.workers !== false) installWorkers();
+
+  return {
+    // Re-point the installed shim (live proxy switch). Fields that are absent
+    // keep their current value.
+    update(next) {
+      if (!next || typeof next !== "object") return;
+      CUR = Object.assign({}, CUR, next);
+      // An empty zone means "back to the direct connection": the native zone.
+      if (setZone && typeof next.timezone === "string") setZone(next.timezone || NATIVE_TZ, CUR.locale);
+      if (next.languages || next.locale) setLangs(CUR.languages, CUR.locale);
+      if (next.geolocation) setGeo(next.geolocation);
+      else if (next.geolocation === null && geoInstalled) G = null;
+      if (CUR.workers !== false) installWorkers();
+    },
+  };
 }
