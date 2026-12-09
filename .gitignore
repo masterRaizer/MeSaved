@@ -1,0 +1,8 @@
+/target/
+/dist/
+/data/
+/profiles/
+/extensions/
+/runtime/
+MeSaved-selftest.log
+*.pdb
