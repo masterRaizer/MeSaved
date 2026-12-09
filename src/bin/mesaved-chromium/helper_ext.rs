@@ -24,6 +24,7 @@ const INJECT_TEMPLATE: &str = include_str!("helper/inject.js");
 const BACKGROUND_JS: &str = include_str!("helper/background.js");
 const CONFIG_MARKER: &str = "/*__MESAVED_CONFIG__*/ null";
 const SHIM_MARKER: &str = "/*__MESAVED_SHIM__*/ null";
+const TZ_MARKER: &str = "/*__MESAVED_TZ__*/ \"\"";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct GeoPoint {
@@ -72,7 +73,10 @@ pub fn manifest(cfg: &HelperConfig) -> serde_json::Value {
             cfg.timezone, cfg.locale
         ),
         "minimum_chrome_version": "111",
-        "permissions": ["privacy"],
+        // `scripting` + host access serve one purpose: the worker's start-up
+        // check that every already-open page got the region shim.
+        "permissions": ["privacy", "scripting", "storage"],
+        "host_permissions": ["<all_urls>"],
         "background": { "service_worker": "background.js" },
         "content_scripts": [{
             "matches": ["<all_urls>"],
@@ -96,11 +100,18 @@ pub fn inject_script(cfg: &HelperConfig) -> String {
     INJECT_TEMPLATE.replacen(CONFIG_MARKER, &json, 1).replacen(SHIM_MARKER, mesaved::shim::function_source(), 1)
 }
 
+/// Render the service worker with the profile's time zone (empty when the
+/// region is unknown, which switches the start-up check off).
+pub fn background_script(cfg: &HelperConfig) -> String {
+    let tz = serde_json::to_string(&cfg.timezone).expect("time zone serializes").replace('<', "\\u003c");
+    BACKGROUND_JS.replacen(TZ_MARKER, &tz, 1)
+}
+
 /// All files of the extension as `(relative path, bytes)`.
 pub fn render(cfg: &HelperConfig) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("manifest.json", serde_json::to_vec_pretty(&manifest(cfg)).expect("manifest serializes")),
-        ("background.js", BACKGROUND_JS.as_bytes().to_vec()),
+        ("background.js", background_script(cfg).into_bytes()),
         ("inject.js", inject_script(cfg).into_bytes()),
         ("icon.png", mesaved::icon::png_128()),
     ]
@@ -141,6 +152,9 @@ pub fn verify_dir(dir: &Path, cfg: &HelperConfig) -> Result<(), String> {
     if !bg.contains("webRTCIPHandlingPolicy") || !bg.contains(WEBRTC_POLICY) {
         return Err("background.js does not enforce the WebRTC policy".into());
     }
+    if bg.contains("__MESAVED_TZ__") || !bg.contains(&format!("const EXPECTED_TZ = {};", serde_json::to_string(&cfg.timezone).unwrap_or_default())) {
+        return Err("background.js does not carry the profile's time zone".into());
+    }
     let inj = fs::read_to_string(dir.join("inject.js")).map_err(|e| e.to_string())?;
     if inj.contains(CONFIG_MARKER) || !inj.contains(&format!("\"timezone\":\"{}\"", cfg.timezone)) {
         return Err("inject.js does not carry the session configuration".into());
@@ -166,16 +180,19 @@ mod tests {
     fn manifest_is_mv3_with_privacy_and_main_world() {
         let m = manifest(&cfg());
         assert_eq!(m["manifest_version"], 3);
-        assert_eq!(m["permissions"], json!(["privacy"]));
+        assert_eq!(m["permissions"], json!(["privacy", "scripting", "storage"]));
         assert_eq!(m["background"]["service_worker"], "background.js");
         let cs = &m["content_scripts"][0];
         assert_eq!(cs["world"], "MAIN");
         assert_eq!(cs["run_at"], "document_start");
         assert_eq!(cs["matches"], json!(["<all_urls>"]));
         assert!(m["description"].as_str().unwrap().contains("Europe/Istanbul"));
-        // No host permissions or debugger access are requested.
-        assert!(m.get("host_permissions").is_none());
-        assert!(!m.to_string().contains("debugger"));
+        // Host access exists only for the worker's start-up shim check;
+        // nothing that looks like automation is requested.
+        assert_eq!(m["host_permissions"], json!(["<all_urls>"]));
+        for forbidden in ["debugger", "nativeMessaging", "webRequest", "cookies", "tabs\""] {
+            assert!(!m.to_string().contains(forbidden), "{forbidden}");
+        }
     }
 
     #[test]
@@ -226,6 +243,8 @@ mod tests {
         // Background worker pins the WebRTC policy.
         let bg = fs::read_to_string(dir.join("background.js")).unwrap();
         assert!(bg.contains("disable_non_proxied_udp"));
+        // ... and re-checks pages that loaded before the extension was ready.
+        assert!(bg.contains("const EXPECTED_TZ = \"Europe/Istanbul\";"));
         // Re-writing replaces stale files.
         fs::write(dir.join("stale.js"), "x").unwrap();
         write(&dir, &c).unwrap();

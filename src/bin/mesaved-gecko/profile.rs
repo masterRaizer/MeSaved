@@ -323,6 +323,8 @@ pub fn user_js(s: &LaunchSettings, first_run: bool) -> String {
     // A session that ended with the supervisor is not a crash to recover from.
     pref("browser.sessionstore.resume_from_crash", b(false));
     pref("toolkit.startup.max_resumed_crashes", i(-1));
+    // No "Open previous tabs?" bar: sessions here are deliberate, not lost.
+    pref("browser.startup.couldRestoreSession.count", i(-1));
     pref("browser.taskbar.lists.enabled", b(false));
     pref("browser.shell.shortcutFavicons", b(false));
 

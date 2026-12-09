@@ -28,6 +28,8 @@ use crate::browser::{self, BrowserKind, LaunchSpec};
 use mesaved::config::RegionSettings;
 use crate::helper_ext::{self, HelperConfig};
 
+/// Result key counting page loads (`/index.html`, which moves on to `/csp.html`).
+const HITS: &str = "__index_hits";
 const HOST_TZ: &str = "America/New_York";
 const TARGET_TZ: &str = "Europe/Istanbul";
 
@@ -155,9 +157,12 @@ async fn serve(listener: TcpListener, results: Results) {
                     results.lock().unwrap().insert(name, v);
                     ("200 OK", "text/plain", "", "ok".into())
                 }
-                (_, "/" | "/index.html") => ("200 OK", "text/html; charset=utf-8", "", PAGE_HTML.into()),
+                (_, "/" | "/index.html") => {
+                    count_page_load(&results);
+                    ("200 OK", "text/html; charset=utf-8", "", PAGE_HTML.into())
+                }
                 // Strict policy: only same-origin workers, so blob: bootstraps are refused.
-                (_, "/csp.html") => (
+                (_, "/csp.html") if count_page_load(&results) => (
                     "200 OK",
                     "text/html; charset=utf-8",
                     "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; worker-src 'self'\r\n",
@@ -183,9 +188,23 @@ async fn serve(listener: TcpListener, results: Results) {
     }
 }
 
+fn count_page_load(results: &Results) -> bool {
+    let mut r = results.lock().unwrap();
+    let hits = r.get(HITS).and_then(Value::as_u64).unwrap_or(0) + 1;
+    r.insert(HITS.into(), hits.into());
+    true
+}
+
 /// Launch Chromium with the helper (as MeSaved does, plus the flags a
 /// headless CI container needs) and collect the two pages' reports.
 async fn run_browser(chrome: &PathBuf, workers: bool) -> HashMap<String, Value> {
+    run_browser_with(chrome, workers, false).await
+}
+
+/// `missed_shim` reproduces Chromium's start-up race (a page committed before
+/// the command-line extension was ready) in its worst form: the content
+/// script never reaches the page, so only the worker's check can notice.
+async fn run_browser_with(chrome: &PathBuf, workers: bool, missed_shim: bool) -> HashMap<String, Value> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let results: Results = Arc::new(Mutex::new(HashMap::new()));
@@ -196,6 +215,12 @@ async fn run_browser(chrome: &PathBuf, workers: bool) -> HashMap<String, Value> 
     let region = RegionSettings { timezone: TARGET_TZ.into(), locale: "tr-TR".into(), latitude: 41.0082, longitude: 28.9784, accuracy: 50.0 };
     let hcfg = HelperConfig::from_region(&region).with_workers(workers);
     let helper = helper_ext::write(&udd.join("MeSavedHelper"), &hcfg).unwrap();
+    if missed_shim {
+        let path = helper.join("manifest.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m.as_object_mut().unwrap().remove("content_scripts");
+        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    }
     browser::prepare_profile(&udd, "e2e", &region, true).unwrap();
     let spec = LaunchSpec {
         exe: chrome.clone(),
@@ -224,12 +249,19 @@ async fn run_browser(chrome: &PathBuf, workers: bool) -> HashMap<String, Value> 
         tokio::time::sleep(Duration::from_millis(250)).await;
         let done = {
             let r = results.lock().unwrap();
-            r.contains_key("index") && r.contains_key("csp")
+            if missed_shim {
+                r.get(HITS).and_then(Value::as_u64).unwrap_or(0) >= 3
+            } else {
+                r.contains_key("index") && r.contains_key("csp")
+            }
         };
         if done || std::time::Instant::now() > deadline {
             break;
         }
     }
+    // Let the helper's start-up check finish (second pass after 1.5 s): a page
+    // that lost the race is reloaded and reports again.
+    tokio::time::sleep(Duration::from_millis(if missed_shim { 4000 } else { 2500 })).await;
     browser::terminate_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
@@ -311,4 +343,20 @@ async fn e2e_worker_sync_can_be_switched_off() {
         assert_eq!(tz(&page[kind]), HOST_TZ, "{kind}: {}", page[kind]);
     }
     assert!(page["classic"]["href"].as_str().unwrap().ends_with("/w.js"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a Chromium binary: set MESAVED_TEST_CHROME"]
+async fn e2e_page_that_missed_the_shim_is_reloaded_once() {
+    let Some(chrome) = chrome_from_env() else {
+        eprintln!("MESAVED_TEST_CHROME not set — skipping");
+        return;
+    };
+    let r = run_browser_with(&chrome, true, true).await;
+    let hits = r.get(HITS).and_then(Value::as_u64).unwrap_or(0);
+    println!("test pages loaded {hits} time(s)");
+    // index.html, then csp.html, plus exactly one reload by the helper's
+    // worker: no reload loop even though this (crippled) helper can never
+    // fix the page.
+    assert_eq!(hits, 3, "expected exactly one reload");
 }

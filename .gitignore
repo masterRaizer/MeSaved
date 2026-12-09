@@ -1,8 +1,15 @@
 /target/
-/dist/
 /data/
 /profiles/
+/profiles-gecko/
 /extensions/
 /runtime/
-MeSaved-selftest.log
 *.pdb
+*-selftest.log
+
+# The two release executables are tracked so they can be downloaded straight
+# from the repository; everything else that appears in dist\ at run time
+# (profiles, runtime, logs) stays out.
+/dist/*
+!/dist/MeSaved-Chromium.exe
+!/dist/MeSaved-Gecko.exe

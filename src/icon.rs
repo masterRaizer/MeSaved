@@ -21,6 +21,14 @@ pub fn window_icon() -> Option<egui::IconData> {
 /// Verify the embedded icon assets (and, on Windows, the RT_GROUP_ICON
 /// resource inside the running executable). Returns a human summary.
 pub fn verify_embedded() -> Result<String, String> {
+    let assets = verify_assets()?;
+    let resource = exe_icon_resource()?;
+    Ok(format!("{assets}, {resource}"))
+}
+
+/// Verify the icon data compiled into the library (PNG and ICO), without
+/// looking at the resources of the running executable.
+pub fn verify_assets() -> Result<String, String> {
     let img = image::load_from_memory_with_format(PNG_256, image::ImageFormat::Png)
         .map_err(|e| format!("embedded PNG does not decode: {e}"))?
         .into_rgba8();
@@ -35,8 +43,7 @@ pub fn verify_embedded() -> Result<String, String> {
     if count < 4 {
         return Err(format!("embedded ICO has only {count} images"));
     }
-    let resource = exe_icon_resource()?;
-    Ok(format!("PNG 256x256 ({} bytes), ICO with {count} sizes, {resource}", PNG_256.len()))
+    Ok(format!("PNG 256x256 ({} bytes), ICO with {count} sizes", PNG_256.len()))
 }
 
 fn parse_ico_count(ico: &[u8]) -> Option<u16> {
@@ -80,7 +87,10 @@ fn exe_icon_resource() -> Result<String, String> {
 mod tests {
     #[test]
     fn embedded_icon_is_valid() {
-        super::verify_embedded().unwrap();
+        // The resource check needs one of the application executables (the
+        // library's own test binary carries no resources); `--self-test` and
+        // the binaries' tests cover it.
+        super::verify_assets().unwrap();
         assert!(super::window_icon().is_some());
     }
 }

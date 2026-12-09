@@ -153,8 +153,9 @@ function row({ selected, child, name, meta, metaErr, lead, onPick, actions }) {
 function proxyRow(p, st, child) {
   const t = st.connection.target;
   const selected = st.connection.status !== "direct" && !!t && t.kind === "proxy" && t.value === p.id;
-  const lead = el("span", `dot ${p.class || "unknown"}`);
-  lead.title = p.class_label || "Not checked yet";
+  const down = !!p.error && !p.checking;
+  const lead = el("span", `dot ${down ? "down" : p.class || "unknown"}`);
+  lead.title = down ? "Not reachable" : p.class_label || "Not checked yet";
   const place = [p.city, p.country].filter(Boolean).join(", ");
   let meta;
   if (p.checking) meta = "Checking…";
@@ -284,6 +285,18 @@ function render(st) {
 
 // ------------------------------------------------------------------ events
 function wire() {
+  const folds = [$("add-panel"), $("profile-panel")];
+  const syncFolds = () => document.body.classList.toggle("folded", folds.some((f) => f.open));
+  folds.forEach((fold) =>
+    fold.addEventListener("toggle", () => {
+      if (fold.open) folds.forEach((other) => other !== fold && (other.open = false));
+      syncFolds();
+    })
+  );
+  $("loc-head").addEventListener("click", () => {
+    folds.forEach((f) => (f.open = false));
+    syncFolds();
+  });
   $("toggle").addEventListener("change", (e) => {
     const on = e.target.checked;
     act(() => {

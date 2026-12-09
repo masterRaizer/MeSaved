@@ -1,0 +1,84 @@
+name: Release
+
+# Builds both editions with the MSVC toolchain and attaches them to a GitHub
+# Release. Runs for every pushed `v*` tag; started by hand it builds the
+# executables as workflow artifacts and, when a tag is given, releases them.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish as a release (for example v1.0.1). Leave empty to only build."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Build both editions
+        run: cargo build --release --bins
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/mesaved-chromium.exe dist/MeSaved-Chromium.exe -Force
+          Copy-Item target/release/mesaved-gecko.exe dist/MeSaved-Gecko.exe -Force
+
+      - name: Self-test
+        shell: pwsh
+        run: |
+          foreach ($name in 'MeSaved-Chromium', 'MeSaved-Gecko') {
+            $p = Start-Process -FilePath "dist/$name.exe" -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow
+            if (Test-Path "dist/$name-selftest.log") { Get-Content "dist/$name-selftest.log" }
+            if ($p.ExitCode -ne 0) { throw "$name self-test failed with exit code $($p.ExitCode)" }
+          }
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-FileHash dist/MeSaved-Chromium.exe, dist/MeSaved-Gecko.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeSaved-windows-x64
+          path: |
+            dist/MeSaved-Chromium.exe
+            dist/MeSaved-Gecko.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        if: env.RELEASE_TAG != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: MeSaved ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          files: |
+            dist/MeSaved-Chromium.exe
+            dist/MeSaved-Gecko.exe
+            dist/SHA256SUMS.txt

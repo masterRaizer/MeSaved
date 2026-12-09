@@ -337,7 +337,14 @@ pub fn verify_identity() -> Result<String, String> {
         let title = wide("MeSaved self-test");
         let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
         if hwnd.is_null() {
-            return Err("cannot create a test window".into());
+            CoUninitialize();
+            // Wine without a display has no window system at all; on real
+            // Windows a desktop session can always create a window.
+            return if is_real_windows() {
+                Err("cannot create a test window".into())
+            } else {
+                Ok("icon resource loads; no display in this Wine session, so the window checks were skipped (applied on real Windows)".into())
+            };
         }
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("MeSaved-Gecko.exe"));
         let result = match apply_identity(hwnd, &exe) {

@@ -71,7 +71,6 @@ fn embed_windows_resources(manifest_dir: &Path, out_dir: &Path, ico: &Path) {
         .set("FileDescription", "MeSaved - Localization & Geo-QA Browser Manager")
         .set("CompanyName", "MeSaved")
         .set("LegalCopyright", "Copyright (c) MeSaved contributors. MIT License.")
-        .set("OriginalFilename", "MeSaved.exe")
         .set("InternalName", "MeSaved")
         .set("ProductVersion", &version)
         .set("FileVersion", &version);

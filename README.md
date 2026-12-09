@@ -1,44 +1,119 @@
 # MeSaved
 
-**MeSaved** is a Windows 11 desktop app for localization and geo QA. It opens isolated Chromium sessions that route through a proxy, then sets each session's timezone, language and geolocation to match the proxy's exit region. Use it to test regional storefronts, localized UIs and proxy-routed web flows in a consistent environment.
+**MeSaved** is a Windows 11 tool for localization and geo QA. It opens isolated browser sessions that route through a proxy, then makes each session's time zone, language and geolocation match the proxy's exit region. Use it to test regional storefronts, localized UIs and proxy-routed web flows in a consistent environment.
 
-It is written in Rust (`eframe`/`egui`, `tokio`, `reqwest`) and ships as a single `MeSaved.exe` with no runtime dependencies.
+It is written in Rust and comes in two editions, built from one Cargo package:
 
-## Features
+| | `MeSaved-Chromium.exe` | `MeSaved-Gecko.exe` |
+|---|---|---|
+| Engine | Any Chromium you have, or a portable download | Portable Firefox ESR, downloaded on first start |
+| Interface | A dark `egui` manager window that launches browsers | The browser itself; MeSaved lives in its toolbar |
+| Switching proxy | Pick a location, then launch | One click in the toolbar popup, no restart |
+| Extensions | Chrome Web Store and unpacked folders | Mozilla Add-ons and local `.xpi` files |
 
-- **Isolated profiles.** Each profile has its own Chromium `--user-data-dir` under `profiles\`. Cookies, cache and storage never mix with your normal browser or with other profiles.
-- **Any Chromium.** MeSaved auto-detects Chrome, Chromium, Ungoogled-Chromium (Stable, Beta, Dev and Canary channels included) and its own `runtime\` folder. You can also browse to a `chrome.exe`, or download a portable Chromium snapshot with one click. The snapshot is about 500 MB and is unpacked into `runtime\`.
-- **Proxy manager.** Supports HTTP, HTTPS (TLS to the proxy) and SOCKS5, with or without username and password. Accepted input formats:
+Both are single executables with no runtime dependencies. They share the proxy relay, the GeoIP lookup, the proxy parser and the credential store (`src/lib.rs`), and they can be used side by side.
+
+## What both editions do
+
+- **Isolated profiles.** Every profile has its own browser data folder. Cookies, cache and storage never mix with your everyday browser or with other profiles.
+- **Proxy formats.** HTTP, HTTPS (TLS to the proxy) and SOCKS5, with or without credentials:
   - `host:port`
   - `host:port:user:pass` (the password may contain `:` and `@`)
   - `user:pass@host:port`
-  - `http://…`, `https://…`, `socks5://…` or `socks5h://…` URLs (percent-encoded credentials)
+  - `http://…`, `https://…`, `socks5://…` or `socks5h://…` URLs
   - IPv6 in brackets, e.g. `[2001:db8::1]:1080`
 
-  Credentials are stored encrypted with Windows DPAPI.
-- **Local proxy bridge.** Chromium only ever talks to `127.0.0.1:<random port>`. A built-in async relay forwards that traffic to the real upstream proxy and adds authentication, so Chromium never shows a proxy-login prompt. SOCKS5 with credentials works too, which Chromium cannot do on its own.
-- **Leak protection:**
-  - **DNS:** `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`. Every hostname is resolved by the proxy (SOCKS5 uses remote DNS).
-  - **WebRTC:** `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, plus a bundled Manifest V3 helper extension that pins `chrome.privacy.network.webRTCIPHandlingPolicy`.
-  - **QUIC:** disabled, so all traffic stays on the TCP proxy path.
-- **Automatic region sync.** Before launch, MeSaved looks up the proxy's exit IP *through the proxy*. It tries `ipwho.is` first, then `ip-api.com`, then `ipapi.co`, and applies the result to the browser:
-  - **Timezone:** sets the `TZ` variable. The helper extension also overrides `Intl.DateTimeFormat`, `Date` and `getTimezoneOffset` at `document_start` in every frame. This is needed because Chromium on Windows ignores `TZ`.
-  - **Language:** `--lang`, `--accept-lang`, `intl.accept_languages` and the `Accept-Language` header, e.g. `tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7`.
-  - **Geolocation:** `navigator.geolocation` returns the proxy city's coordinates, and the permission is pre-granted for the profile.
+  Passwords are stored encrypted with Windows DPAPI.
+- **Local proxy relay.** The browser only ever talks to `127.0.0.1:<random port>`. An async relay forwards that traffic to the real proxy and adds the credentials, so the browser never shows a proxy-login prompt. The relay's upstream can be swapped while the browser is running.
+- **Location picker.** Saved proxies are checked through themselves and grouped by the country they exit in. Pick a country, a single proxy or "Recommended" (fastest working proxy, clean exits first).
+- **Exit-node diagnostics.** For every proxy MeSaved shows the exit IP, city, time zone, ISP / organisation, ASN and a classification badge: **Residential / Clean** (green), **Mobile** (cyan), **Datacenter** (amber) or **Flagged proxy** (red). The data comes from `ipwho.is`, with `ip-api.com` and `ipapi.co` as fallbacks, always queried through the proxy.
+- **Region sync.** Time zone (`Intl`, `Date`, offsets), `navigator.language(s)`, the `Accept-Language` header and geolocation follow the proxy's region, in pages, frames and (optionally) Web Workers and Shared Workers.
+- **Leak protection.** DNS is resolved by the proxy, WebRTC cannot use non-proxied UDP or reveal local addresses, and QUIC / HTTP/3 is off so everything stays on the proxy path.
+- **Clean session.** No automation switches, no remote debugging port, no WebDriver or Marionette, never headless. Sites see an ordinary desktop browser.
 
-  You can switch auto-sync off for any profile and enter the timezone, locale and coordinates by hand.
-- **Extensions:**
-  - Install from the Chrome Web Store by URL or ID. MeSaved downloads the CRX, verifies it, unpacks it and keeps the store extension ID.
-  - Add your own unpacked extension folders with a folder picker.
-  - Turn each extension on per profile. All of them load through `--load-extension`.
-- **Clean launch.** MeSaved never passes `--enable-automation`, never attaches DevTools or `--remote-debugging-*`, never runs headless and never adds webdriver switches. Sites see a normal desktop Chromium.
+## MeSaved-Chromium
+
+1. Start `MeSaved-Chromium.exe`.
+2. Open **Browser** and check that a browser was detected (Chrome, Chromium and Ungoogled-Chromium are found automatically). If none was, click **⬇ Download portable Chromium** (about 500 MB, unpacked into `runtime\chromium\`).
+3. On **Profiles**, click **+ New**, paste a proxy or choose a location, and click **🔎 Test proxy & detect region**.
+4. Click **▶ Launch Browser**. **■ Stop browser** closes the whole browser process tree.
+5. Optional: on **Extensions**, install from the Chrome Web Store by URL or ID, or add unpacked folders, then tick them per profile.
+
+A profile with a proxy is never launched unprotected: if the proxy check fails, the launch is cancelled.
+
+Details:
+
+- DNS: `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`. WebRTC: `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` plus a bundled Manifest V3 helper extension that pins `chrome.privacy.network.webRTCIPHandlingPolicy`.
+- The helper applies the region at `document_start` in every frame. Chromium on Windows ignores the `TZ` variable, so the helper does the real work there.
+- **Sync timezone in Web Workers** (per profile, on by default) starts workers through a small bootstrap so they report the same region. Sites whose `worker-src` policy forbids `blob:` workers fall back to the native worker automatically; switch the option off for such sites if you prefer.
+- Chromium can load the very first page before a command-line extension is ready. The helper checks the open tabs once per session and reloads a page that missed the region settings.
+
+```
+MeSaved-Chromium.exe                        start the manager
+MeSaved-Chromium.exe --launch "<profile>"   launch one profile without the window and wait until it closes
+MeSaved-Chromium.exe --self-test            verify the build; exit code 0 on success
+MeSaved-Chromium.exe --version
+```
+
+## MeSaved-Gecko
+
+Double-click `MeSaved-Gecko.exe` and the browser opens. There is no launcher window.
+
+On the first start a small progress window downloads the official Firefox ESR installer for 64-bit Windows from Mozilla, verifies it against Mozilla's published SHA-512 list and unpacks its `core\` folder into `runtime\gecko\`. The installer is never run: no administrator rights, nothing in `Program Files` or `AppData`.
+
+The browser is real Firefox with its dark Proton interface, a subtle MeSaved accent and the MeSaved button next to the address bar. The button's popup has:
+
+- **Status card:** on/off switch, exit IP, flag and city, time zone, ISP / ASN and the exit-node badge.
+- **Location:** a searchable list of your proxies grouped by country. Click one and the relay switches to it while the browser keeps running. Open pages pick up the new time zone, languages and geolocation immediately; a **Reload tab** hint appears because a reload makes the page re-read everything.
+- **Add proxies:** paste one or many lines in any of the formats above.
+- **Profile & sync:** create or switch isolated profiles (the browser restarts into the other profile), **Sync timezone in Web Workers**, **Disable WebRTC completely**, and buttons for the Add-ons Manager and addons.mozilla.org. Any Firefox extension or local `.xpi` can be installed as usual.
+
+While a proxy is being connected, and whenever the chosen location has no working proxy, the relay blocks all traffic instead of falling back to your own connection. Switching the toggle off is the only way to browse directly.
+
+How it stays out of the way of your other browsers:
+
+- Firefox is started with `MOZ_NO_REMOTE=1`, `MOZ_LEGACY_PROFILES=1` and `-no-remote -new-instance -profile "<folder>"`, so it never joins a running Firefox or Firefox Nightly and never reads `%APPDATA%\Mozilla`. Profiles live in `profiles-gecko\<name>\`.
+- MeSaved writes nothing to the registry. Instead of native messaging, the toolbar extension talks to MeSaved over `127.0.0.1:<random port>` with a random token that is created for each session. Requests without the token, from web pages or for another host name are refused.
+- On Windows, every MeSaved browser window gets its own taskbar identity (`MeSaved.GeckoBrowser`), relaunch command and the MeSaved icon, so it shows as a separate taskbar button and does not group with Firefox Nightly.
+- When the last browser window closes, MeSaved stops the relay and the control port and exits. Nothing keeps running.
+
+Network settings written to the profile on every start: `network.proxy.type = 1` with HTTP, HTTPS and SOCKS5 all pointing at the relay, `network.proxy.socks_remote_dns = true`, `network.dns.disablePrefetch = true`, `network.trr.mode = 5`, `media.peerconnection.ice.proxy_only_if_behind_proxy`, `default_address_only` and `no_host` all `true`, `dom.webdriver.enabled = false`, and `geo.provider.network.url` set to the region's coordinates. `distribution\policies.json` switches off telemetry, studies, Pocket, Firefox Account prompts, sponsored content and Firefox's own updater.
+
+```
+MeSaved-Gecko.exe [URL…]              open the browser
+MeSaved-Gecko.exe --profile <name>    open (or create) an isolated profile
+MeSaved-Gecko.exe --manager           optional window: runtime download/update, profiles, folders
+MeSaved-Gecko.exe --update-runtime    replace the runtime with the latest Firefox ESR
+MeSaved-Gecko.exe --self-test         verify the build without starting a browser; exit code 0 on success
+MeSaved-Gecko.exe --version
+```
+
+Your own interface tweaks go in `profiles-gecko\<name>\chrome\userChrome-custom.css`; MeSaved does not overwrite that file.
+
+## Data layout
+
+Data is stored next to the executable when that folder is writable, otherwise in `%LOCALAPPDATA%\MeSaved`. Set `MESAVED_HOME` to choose another place.
+
+```
+data\config.json            Chromium edition: profiles, proxies, extension library
+data\gecko-config.json      Gecko edition: profiles, proxies, settings
+data\mesaved.log            Chromium edition log
+data\mesaved-gecko.log      Gecko edition log
+profiles\<id>\              Chromium profiles
+profiles-gecko\<name>\      Gecko profiles
+extensions\<id>\            unpacked Chrome extensions
+runtime\chromium\           portable Chromium (when downloaded)
+runtime\gecko\              portable Firefox ESR
+```
 
 ## Building
 
-Prerequisites (Windows 10/11, x64):
+Ready-made executables are in [`dist/`](dist) and on the Releases page.
 
-1. Rust stable from <https://rustup.rs>, with the default `x86_64-pc-windows-msvc` toolchain.
-2. Visual Studio 2022 Build Tools with the **Desktop development with C++** workload. This provides the MSVC linker and the Windows 10/11 SDK, whose `rc.exe` embeds the icon and manifest.
+To build on Windows 10/11 (x64) you need:
+
+1. Rust stable from <https://rustup.rs> with the default `x86_64-pc-windows-msvc` toolchain.
+2. Visual Studio 2022 Build Tools with the **Desktop development with C++** workload (MSVC linker and the Windows SDK, whose `rc.exe` embeds the icon and manifest).
 
 Then run:
 
@@ -46,55 +121,17 @@ Then run:
 build.bat
 ```
 
-`build.bat` performs these steps:
+It runs `cargo test`, builds `cargo build --release --bins`, copies the results to `dist\MeSaved-Chromium.exe` and `dist\MeSaved-Gecko.exe`, and runs `--self-test` on both. It stops with a non-zero exit code at the first step that fails.
 
-1. runs `cargo test`;
-2. builds `cargo build --release`;
-3. copies `target\release\mesaved.exe` to `dist\MeSaved.exe`;
-4. runs `dist\MeSaved.exe --self-test`.
-
-It stops with a non-zero exit code at the first step that fails.
-
-`build.rs` draws the app icon in code: a dark-slate shield with a globe grid, a cyan-to-emerald rim and an "MS" monogram. It writes `assets\mesaved.ico` and `assets\mesaved.png`, embeds the icon (resource #1), the version info and the application manifest (PerMonitorV2 DPI, Windows 10/11, long paths) into the executable. The same image is used as the window icon.
+`build.rs` draws the icon in code (a dark-slate shield with a globe grid, a cyan-to-emerald rim and an "MS" monogram), writes `assets\mesaved.ico` and `assets\mesaved.png`, and embeds the icon, version information and application manifest into both executables.
 
 To cross-compile from Linux, install MinGW-w64 and run:
 
 ```bash
-cargo build --release --target x86_64-pc-windows-gnu
+cargo build --release --bins --target x86_64-pc-windows-gnu
 ```
 
-## Usage
-
-1. Start `MeSaved.exe`.
-2. Open **Browser** and check that a browser was detected. If none was found, click **⬇ Download portable Chromium**.
-3. On **Profiles**, click **+ New**, paste a proxy and click **🔎 Test proxy & detect region**. The status chip shows the exit IP, country, timezone and locale.
-4. Click **▶ Launch Browser**. The session card shows progress (relay, GeoIP, launch), the relay address and live traffic. **■ Stop browser** closes the whole browser process tree.
-5. Optional: on **Extensions**, install Web Store or unpacked extensions, then tick them in a profile's Extensions card.
-
-A profile with a proxy is never launched unprotected. If the proxy check fails, the launch is cancelled.
-
-### Command line
-
-```
-MeSaved.exe                        start the desktop application
-MeSaved.exe --self-test            verify icon embedding, helper extension and proxy relay; exit 0 on success
-MeSaved.exe --launch "<profile>"   launch one profile (name or id) without the GUI and wait until it closes
-MeSaved.exe --version
-```
-
-`--self-test` prints its report to the console and also writes `MeSaved-selftest.log` next to the executable.
-
-### Data layout
-
-MeSaved stores its data next to `MeSaved.exe` when that folder is writable, otherwise in `%LOCALAPPDATA%\MeSaved`. Set `MESAVED_HOME` to choose another location.
-
-```
-data\config.json      profiles, settings, extension library (proxy credentials DPAPI-encrypted)
-data\mesaved.log      application log (rotated at 4 MB)
-profiles\<id>\        isolated Chromium user-data-dir per profile (+ MeSavedHelper\ extension)
-extensions\<id>\      unpacked Web Store / copied extension files
-runtime\chromium\     portable Chromium (when downloaded)
-```
+`.github/workflows/release.yml` builds both executables on `windows-latest` with MSVC, self-tests them and attaches them to a GitHub Release whenever a `v*` tag is pushed. It can also be started by hand.
 
 ## Testing
 
@@ -102,26 +139,27 @@ runtime\chromium\     portable Chromium (when downloaded)
 cargo test
 ```
 
-This runs the offline tests:
+runs the offline tests of the shared core and both editions: proxy parsing, relay forwarding through SOCKS5 and HTTP proxies with authentication, switching the relay's upstream while connections are open, GeoIP parsing and exit-node classification, launch arguments, helper-extension and `.xpi` generation, `user.js` and `policies.json`, the control port's token checks, and unpacking of the Firefox installer format.
 
-- proxy string parsing;
-- Manifest V3 helper generation;
-- relay binding;
-- end-to-end relay forwarding through SOCKS5 and HTTP proxies, with auth and remote hostname resolution;
-- CRX parsing;
-- GeoIP response parsing;
-- launch-argument hygiene.
-
-The live tests need network access and are ignored by default:
+Tests that need a browser or the network are ignored by default:
 
 ```bash
-cargo test -- --ignored
+MESAVED_TEST_CHROME=/path/to/chrome cargo test --bin mesaved-chromium -- --ignored e2e_ --test-threads=1
 ```
 
-Set `MESAVED_TEST_PROXY=<proxy>` to run the live GeoIP test through a real proxy.
+```bash
+MESAVED_TEST_FIREFOX=/path/to/firefox-folder cargo test --bin mesaved-gecko -- --ignored e2e_ --test-threads=1
+```
+
+They start the real browser the way MeSaved does (no automation channel) against a local test site and local test proxies, and check the region in pages and workers, DNS and WebRTC behaviour, the toolbar extension, live switching and profile isolation. `MESAVED_TEST_PROXY=<proxy>` with `cargo test -- --ignored live_lookup` runs the GeoIP lookup through a real proxy.
 
 ## Known limitations
 
-- **Branded Google Chrome 137+ ignores `--load-extension`.** MeSaved adds `--disable-features=DisableLoadExtensionCommandLineSwitch` and shows a warning, but Chromium, Ungoogled-Chromium or the portable download is the reliable choice. Without the helper extension, Chrome still applies the language, WebRTC and proxy settings, but not the timezone or geolocation overrides.
-- **Web Workers use the system timezone on Windows.** Content scripts do not run in Worker contexts, and Chromium on Windows reads the timezone from the OS rather than from `TZ`. On Linux and macOS, `TZ` covers workers too.
-- **One window per profile.** If a profile is already open, launching it again hands off to the existing window. MeSaved reports this in the session card.
+- **Branded Google Chrome 137+ ignores `--load-extension`.** The Chromium edition warns about it; use Chromium, Ungoogled-Chromium or the portable download. Without the helper, Chrome still gets the proxy, language and WebRTC settings but not the time zone or geolocation.
+- **Strict `worker-src` policies.** On sites that forbid `blob:` workers, workers start natively and report the machine's own time zone. Pages and frames are not affected.
+- **A brand-new `about:blank` frame** created and read by a page in the same task can be read before the region settings reach it.
+- **Gecko: Firefox's own wording stays.** MeSaved does not modify Mozilla's files, so window titles and a few dialogs still say "Mozilla Firefox", and the settings page shows the "managed by your organization" note because of `policies.json`.
+- **Gecko: the interface language is English.** Sites see the region's languages, but `Intl` formatting without an explicit locale uses the browser build's `en-US`.
+- **Gecko: registry.** MeSaved itself writes nothing to the registry. Firefox may keep a small per-installation note of its own under `HKCU\Software\Mozilla`, keyed to the `runtime\gecko` path; it does not change the entries of an installed Firefox or Firefox Nightly.
+- **Gecko: updates** are not automatic. Run `MeSaved-Gecko.exe --update-runtime` (or use `--manager`) to move to the latest Firefox ESR.
+- **One window group per profile.** Starting a profile that is already open hands the request to the running instance.

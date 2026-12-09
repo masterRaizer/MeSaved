@@ -362,7 +362,7 @@ summary:focus-visible,
 /* Location list */
 .list {
   margin-top: 6px;
-  max-height: 232px;
+  max-height: 208px;
   overflow-y: auto;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -455,6 +455,33 @@ summary:focus-visible,
 }
 .dot.flagged {
   background: var(--red);
+}
+.dot.down {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--red);
+}
+
+/* One section at a time: Firefox caps extension panels at 600 px, so the
+   location list steps aside while "Add proxies" or "Profile & sync" is open. */
+body {
+  max-height: 596px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+body.folded #search,
+body.folded #locations,
+body.folded #check-all {
+  display: none;
+}
+body.folded #loc-head {
+  cursor: pointer;
+  color: var(--dim);
+}
+body.folded #loc-head::after {
+  content: "  ›";
+}
+body.folded #loc-head:hover {
+  color: var(--text);
 }
 .icon-btn {
   font: inherit;

@@ -3,7 +3,7 @@
 //! Checks icon embedding, helper-extension generation, proxy parsing, launch
 //! argument hygiene and proxy-relay startup (with in-process SOCKS5 / HTTP
 //! upstreams, no internet needed). Prints a report to the parent console,
-//! writes `MeSaved-selftest.log` next to the executable (or the temp dir) and
+//! writes `MeSaved-Chromium-selftest.log` next to the executable (or the temp dir) and
 //! returns the process exit code (0 = all passed).
 
 use std::fmt::Write as _;
@@ -77,8 +77,8 @@ pub fn run() -> i32 {
     let _ = writeln!(rep.text, "{summary}");
 
     let log_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)).unwrap_or_else(std::env::temp_dir);
-    if std::fs::write(log_dir.join("MeSaved-selftest.log"), &rep.text).is_err() {
-        let _ = std::fs::write(std::env::temp_dir().join("MeSaved-selftest.log"), &rep.text);
+    if std::fs::write(log_dir.join("MeSaved-Chromium-selftest.log"), &rep.text).is_err() {
+        let _ = std::fs::write(std::env::temp_dir().join("MeSaved-Chromium-selftest.log"), &rep.text);
     }
     if rep.failures == 0 {
         0
