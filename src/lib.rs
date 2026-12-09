@@ -45,6 +45,14 @@ pub fn install_crypto_provider() {
     });
 }
 
+/// Fill `buf` from the operating system's cryptographic random generator
+/// (session tokens, private event-channel names).
+pub fn random_bytes(buf: &mut [u8]) {
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    provider.secure_random.fill(buf).expect("the OS random generator is available");
+}
+
 /// GUI-subsystem executables have no console: attach to the parent's (cmd /
 /// PowerShell) so `--self-test`, `--help` and friends can print.
 pub fn attach_parent_console() {

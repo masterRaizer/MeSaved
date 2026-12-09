@@ -2,7 +2,7 @@
 name = "mesaved"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "MeSaved - isolated Localization & Geo-QA browser manager for Windows 11 (Chromium and Gecko editions)"
 license = "MIT"
 build = "build.rs"
@@ -16,6 +16,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "mesaved-chromium"
 path = "src/bin/mesaved-chromium/main.rs"
+
+# Variant 2: supervisor for a portable Firefox ESR runtime   ->  dist/MeSaved-Gecko.exe
+[[bin]]
+name = "mesaved-gecko"
+path = "src/bin/mesaved-gecko/main.rs"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu", "x11", "wayland"] }

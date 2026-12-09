@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>MeSaved</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="top">
+      <img class="logo" src="../icons/icon.png" alt="" />
+      <span class="brand">MeSaved</span>
+      <span class="spacer"></span>
+      <button id="profile-chip" class="chip" type="button" title="Profiles and sync options">
+        <span id="profile-name">default</span>
+      </button>
+    </header>
+
+    <div id="offline" class="notice error" hidden>
+      <strong>MeSaved is not running.</strong>
+      The supervisor that carries this browser's traffic has stopped, so pages cannot load. Close the browser and start
+      MeSaved-Gecko again.
+    </div>
+
+    <main id="main" hidden>
+      <!-- Status -->
+      <section class="card" id="status-card" data-status="direct">
+        <div class="status-row">
+          <div class="status-text">
+            <div id="status-title" class="status-title">Off</div>
+            <div id="status-sub" class="status-sub">Direct connection</div>
+          </div>
+          <label class="switch" title="Proxy connection">
+            <input id="toggle" type="checkbox" />
+            <span class="track"><span class="thumb"></span></span>
+          </label>
+        </div>
+        <dl id="exit" class="facts" hidden>
+          <div><dt>Exit IP</dt><dd id="exit-ip"></dd></div>
+          <div><dt>Time zone</dt><dd id="exit-tz"></dd></div>
+          <div class="wide"><dt>Network</dt><dd id="exit-net"></dd></div>
+          <div class="wide"><dt>Exit node</dt><dd><span id="exit-class" class="badge"></span><span id="exit-class-note" class="muted"></span></dd></div>
+        </dl>
+        <div id="status-msg" class="status-msg" hidden></div>
+        <div id="reload-hint" class="hint-row" hidden>
+          <span>Region changed. Reload open pages so every site sees it.</span>
+          <button id="reload-tab" class="btn small" type="button">Reload tab</button>
+        </div>
+      </section>
+
+      <!-- Locations -->
+      <section>
+        <div class="section-head">
+          <h2>Location</h2>
+          <button id="check-all" class="btn ghost small" type="button" title="Re-check every proxy (latency, region, exit node)">Check all</button>
+        </div>
+        <input id="search" class="field" type="search" placeholder="Search countries, cities, proxies" autocomplete="off" spellcheck="false" />
+        <div id="locations" class="list" role="listbox" aria-label="Locations"></div>
+      </section>
+
+      <!-- Add -->
+      <details id="add-panel" class="fold">
+        <summary>Add proxies</summary>
+        <textarea
+          id="add-text"
+          class="field mono"
+          rows="3"
+          spellcheck="false"
+          autocomplete="off"
+          placeholder="host:port&#10;host:port:user:pass&#10;socks5://user:pass@host:port"
+        ></textarea>
+        <div class="add-row">
+          <div class="segmented" role="radiogroup" aria-label="Type for lines without a scheme">
+            <button type="button" data-scheme="http" class="seg">HTTP</button>
+            <button type="button" data-scheme="https" class="seg">HTTPS</button>
+            <button type="button" data-scheme="socks5" class="seg">SOCKS5</button>
+          </div>
+          <span class="spacer"></span>
+          <button id="add-btn" class="btn primary" type="button">Add</button>
+        </div>
+        <div id="add-result" class="muted small-text" hidden></div>
+        <div class="muted small-text">Passwords are encrypted with Windows DPAPI by MeSaved and never stored in the browser.</div>
+      </details>
+
+      <!-- Profile & sync -->
+      <details id="profile-panel" class="fold">
+        <summary>Profile &amp; sync</summary>
+        <div class="form-row">
+          <label for="profile-select">Profile</label>
+          <select id="profile-select" class="field"></select>
+        </div>
+        <div class="form-row">
+          <input id="profile-new" class="field" type="text" maxlength="40" placeholder="New profile name" spellcheck="false" autocomplete="off" />
+          <button id="profile-create" class="btn" type="button">Create</button>
+        </div>
+        <div id="profile-msg" class="muted small-text" hidden></div>
+        <label class="check">
+          <input id="opt-workers" type="checkbox" />
+          <span>
+            Sync timezone in Web Workers
+            <small>Turn off for sites whose security policy blocks blob workers.</small>
+          </span>
+        </label>
+        <label class="check">
+          <input id="opt-webrtc" type="checkbox" />
+          <span>
+            Disable WebRTC completely
+            <small>Calls and screen sharing stop working. Without this, WebRTC is still kept inside the proxy.</small>
+          </span>
+        </label>
+        <div class="btn-row">
+          <button id="open-addons" class="btn" type="button">Add-ons and themes</button>
+          <button id="open-amo" class="btn" type="button">Browse Mozilla Add-ons</button>
+        </div>
+      </details>
+
+      <footer id="about" class="muted small-text"></footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

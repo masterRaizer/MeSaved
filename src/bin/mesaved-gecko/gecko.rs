@@ -9,7 +9,7 @@
 //! are needed.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,10 +130,17 @@ pub fn release_from_url(url: &str) -> Option<(String, String)> {
     let rest = url.split("/releases/").nth(1)?;
     let rest = rest.split(['?', '#']).next()?;
     let (version, file) = rest.split_once('/')?;
-    if version.is_empty() || file.is_empty() || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.') {
+    let file = percent_decode(file);
+    let version_ok = version.as_bytes().first().is_some_and(u8::is_ascii_digit) && !version.contains("..") && version.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.');
+    if !version_ok || file.is_empty() || file.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
         return None;
     }
-    Some((version.to_string(), percent_decode(file)))
+    // Only Mozilla's own hosts are accepted as the origin of a runtime.
+    let host = url.strip_prefix("https://")?.split('/').next()?.to_ascii_lowercase();
+    if !(host.ends_with(".mozilla.net") || host.ends_with(".mozilla.org")) {
+        return None;
+    }
+    Some((version.to_string(), file))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -348,7 +355,10 @@ mod tests {
         assert_eq!(v, "153.9.0esr");
         assert_eq!(f, "win64/en-US/Firefox Setup 153.9.0esr.exe");
         assert!(release_from_url("https://example.com/firefox.exe").is_none());
-        assert!(release_from_url("https://x/releases/../../evil/a.exe").is_none());
+        assert!(release_from_url("https://ftp.mozilla.org/pub/firefox/releases/../../evil/a.exe").is_none());
+        assert!(release_from_url("https://ftp.mozilla.org/pub/firefox/releases/153.9.0esr/win64/../x.exe").is_none());
+        assert!(release_from_url("https://evil.example/pub/firefox/releases/153.9.0esr/win64/en-US/a.exe").is_none());
+        assert!(release_from_url("http://ftp.mozilla.org/pub/firefox/releases/153.9.0esr/win64/en-US/a.exe").is_none());
     }
 
     #[test]
