@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use egui::{Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Sense, Stroke, TextStyle, Vec2};
 
 use crate::browser::{self, BrowserInstall, DownloadProgress};
-use crate::config::{self, now_unix, AppConfig, ExtensionEntry, ExtensionSource, GeoInfo, Profile, ProxyConfig, ProxyKind};
+use mesaved::config::{self, now_unix, AppConfig, ExtensionEntry, ExtensionSource, GeoInfo, Profile, ProxyConfig, ProxyKind};
 use crate::extensions;
-use crate::geoip::{self, Route};
-use crate::locale;
-use crate::locations;
-use crate::logging;
+use mesaved::geoip::{self, Route};
+use mesaved::locale;
+use mesaved::locations;
+use mesaved::logging;
 use crate::session::{region_from_geo, LaunchRequest, Phase, SessionManager, SessionState};
 
 // ---------------------------------------------------------------------------
@@ -132,7 +132,7 @@ pub fn run(rt: tokio::runtime::Runtime) -> eframe::Result<()> {
         .with_app_id("MeSaved")
         .with_inner_size([1220.0, 800.0])
         .with_min_inner_size([980.0, 640.0]);
-    if let Some(icon) = crate::icon::window_icon() {
+    if let Some(icon) = mesaved::icon::window_icon() {
         vp = vp.with_icon(Arc::new(icon));
     }
     let options = eframe::NativeOptions { viewport: vp, centered: true, ..Default::default() };
@@ -147,7 +147,7 @@ impl App {
         let sessions = SessionManager::new(rt.handle().clone());
         let c2 = ctx.clone();
         sessions.set_repaint(move || c2.request_repaint());
-        let logo = image::load_from_memory_with_format(crate::icon::PNG_256, image::ImageFormat::Png).ok().map(|img| {
+        let logo = image::load_from_memory_with_format(mesaved::icon::PNG_256, image::ImageFormat::Png).ok().map(|img| {
             let img = img.into_rgba8();
             let size = [img.width() as usize, img.height() as usize];
             ctx.load_texture("mesaved-logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
@@ -333,7 +333,7 @@ impl App {
             return;
         };
         let Some(profile) = self.cfg.profile(id).cloned() else { return };
-        let candidates = match locations::candidates(&self.cfg, &profile) {
+        let candidates = match profile.proxy().map_err(|e| format!("Invalid proxy: {e}")).and_then(|own| locations::candidates(&self.cfg.proxy_pool, &profile.location, own)) {
             Ok(c) => c,
             Err(e) => {
                 self.notify(e, true);

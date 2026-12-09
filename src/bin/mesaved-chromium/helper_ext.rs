@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::config::RegionSettings;
+use mesaved::config::RegionSettings;
 
 pub const HELPER_NAME: &str = "MeSaved Environment Helper";
 pub const WEBRTC_POLICY: &str = "disable_non_proxied_udp";
 const INJECT_TEMPLATE: &str = include_str!("helper/inject.js");
 const BACKGROUND_JS: &str = include_str!("helper/background.js");
 const CONFIG_MARKER: &str = "/*__MESAVED_CONFIG__*/ null";
+const SHIM_MARKER: &str = "/*__MESAVED_SHIM__*/ null";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct GeoPoint {
@@ -50,7 +51,7 @@ impl HelperConfig {
             longitude: r.longitude,
             accuracy: if r.accuracy.is_finite() && r.accuracy > 0.0 { r.accuracy } else { 50.0 },
         });
-        let languages = crate::locale::accept_languages(&r.locale).split(',').map(str::to_string).filter(|l| !l.is_empty()).collect();
+        let languages = mesaved::locale::accept_languages(&r.locale).split(',').map(str::to_string).filter(|l| !l.is_empty()).collect();
         HelperConfig { timezone: r.timezone.clone(), locale: r.locale.clone(), languages, geolocation: geo, workers: true }
     }
 
@@ -92,7 +93,7 @@ pub fn inject_script(cfg: &HelperConfig) -> String {
     // Keep the payload inert inside a <script>-less JS context: escape `<` so a
     // hostile locale string can never terminate anything.
     let json = json.replace('<', "\\u003c");
-    INJECT_TEMPLATE.replacen(CONFIG_MARKER, &json, 1)
+    INJECT_TEMPLATE.replacen(CONFIG_MARKER, &json, 1).replacen(SHIM_MARKER, mesaved::shim::function_source(), 1)
 }
 
 /// All files of the extension as `(relative path, bytes)`.
@@ -101,7 +102,7 @@ pub fn render(cfg: &HelperConfig) -> Vec<(&'static str, Vec<u8>)> {
         ("manifest.json", serde_json::to_vec_pretty(&manifest(cfg)).expect("manifest serializes")),
         ("background.js", BACKGROUND_JS.as_bytes().to_vec()),
         ("inject.js", inject_script(cfg).into_bytes()),
-        ("icon.png", crate::icon::png_128()),
+        ("icon.png", mesaved::icon::png_128()),
     ]
 }
 
@@ -203,7 +204,7 @@ mod tests {
 
     #[test]
     fn writes_and_verifies_extension_dir() {
-        let dir = std::env::temp_dir().join(format!("mesaved-helper-{}", crate::config::new_id()));
+        let dir = std::env::temp_dir().join(format!("mesaved-helper-{}", mesaved::config::new_id()));
         let c = cfg();
         write(&dir, &c).unwrap();
         verify_dir(&dir, &c).unwrap();

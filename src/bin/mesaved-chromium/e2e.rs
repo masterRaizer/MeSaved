@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::browser::{self, BrowserKind, LaunchSpec};
-use crate::config::RegionSettings;
+use mesaved::config::RegionSettings;
 use crate::helper_ext::{self, HelperConfig};
 
 const HOST_TZ: &str = "America/New_York";
@@ -191,7 +191,7 @@ async fn run_browser(chrome: &PathBuf, workers: bool) -> HashMap<String, Value> 
     let results: Results = Arc::new(Mutex::new(HashMap::new()));
     let server = tokio::spawn(serve(listener, results.clone()));
 
-    let udd = std::env::temp_dir().join(format!("mesaved-e2e-{}", crate::config::new_id()));
+    let udd = std::env::temp_dir().join(format!("mesaved-e2e-{}", mesaved::config::new_id()));
     std::fs::create_dir_all(&udd).unwrap();
     let region = RegionSettings { timezone: TARGET_TZ.into(), locale: "tr-TR".into(), latitude: 41.0082, longitude: 28.9784, accuracy: 50.0 };
     let hcfg = HelperConfig::from_region(&region).with_workers(workers);

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::config::{b64, extensions_dir, new_id, now_unix, ExtensionEntry, ExtensionSource};
+use mesaved::config::{b64, extensions_dir, new_id, now_unix, ExtensionEntry, ExtensionSource};
 
 /// Extract a 32-character store id from a raw id or any Web Store URL.
 pub fn parse_store_id(input: &str) -> Option<String> {
@@ -234,7 +234,7 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 /// Download and install an extension from the Chrome Web Store.
 pub async fn install_from_store(input: &str, prodversion: &str) -> Result<ExtensionEntry, String> {
     let id = parse_store_id(input).ok_or("enter a Chrome Web Store URL or 32-character extension id")?;
-    crate::install_crypto_provider();
+    mesaved::install_crypto_provider();
     let client = reqwest::Client::builder()
         .user_agent(format!(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{prodversion} Safari/537.36"

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::browser::{self, BrowserKind, LaunchSpec, FORBIDDEN_SWITCHES};
-use crate::config::{new_id, ProxyConfig, ProxyKind, RegionSettings};
+use mesaved::config::{new_id, ProxyConfig, ProxyKind, RegionSettings};
 use crate::helper_ext::{self, HelperConfig};
 
 #[cfg(windows)]
@@ -54,7 +54,7 @@ pub fn run() -> i32 {
     let _ = writeln!(rep.text, "{header}");
 
     // 1. Icon
-    rep.check("icon embedding", crate::icon::verify_embedded());
+    rep.check("icon embedding", mesaved::icon::verify_embedded());
 
     // 2. Helper extension
     rep.check("helper extension generation", check_helper());
@@ -147,7 +147,7 @@ fn check_args() -> Result<String, String> {
 
 fn check_relay() -> Result<String, String> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
-    let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), crate::proxy::fixtures::verify_relay_end_to_end()).await });
+    let r = rt.block_on(async { tokio::time::timeout(Duration::from_secs(20), mesaved::proxy::fixtures::verify_relay_end_to_end()).await });
     rt.shutdown_timeout(Duration::from_millis(200));
     match r {
         Ok(Ok(lines)) => {

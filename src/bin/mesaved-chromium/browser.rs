@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use crate::config::{runtime_dir, RegionSettings};
-use crate::locale::accept_languages;
+use mesaved::config::{runtime_dir, RegionSettings};
+use mesaved::locale::accept_languages;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -313,7 +313,7 @@ const CFT_JSON: &str = "https://googlechromelabs.github.io/chrome-for-testing/la
 /// Download the latest open-source Chromium snapshot into `./runtime/`
 /// (falling back to the Chrome-for-Testing stable build).
 pub async fn download_portable(progress: Arc<DownloadProgress>) -> Result<BrowserInstall, String> {
-    crate::install_crypto_provider();
+    mesaved::install_crypto_provider();
     let client = reqwest::Client::builder()
         .user_agent(concat!("MeSaved/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(std::time::Duration::from_secs(20))
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn prepares_preferences() {
-        let dir = std::env::temp_dir().join(format!("mesaved-prefs-{}", crate::config::new_id()));
+        let dir = std::env::temp_dir().join(format!("mesaved-prefs-{}", mesaved::config::new_id()));
         fs::create_dir_all(dir.join("Default")).unwrap();
         fs::write(dir.join("Default/Preferences"), r#"{"keep":{"me":1},"intl":{"other":true}}"#).unwrap();
         let r = RegionSettings { timezone: "Asia/Tokyo".into(), locale: "ja-JP".into(), latitude: 35.0, longitude: 139.0, accuracy: 20.0 };
@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn detects_version_from_layout() {
-        let dir = std::env::temp_dir().join(format!("mesaved-ver-{}", crate::config::new_id()));
+        let dir = std::env::temp_dir().join(format!("mesaved-ver-{}", mesaved::config::new_id()));
         fs::create_dir_all(dir.join("131.0.6778.86")).unwrap();
         fs::create_dir_all(dir.join("131.0.6778.108")).unwrap();
         fs::write(dir.join("chrome.exe"), b"").unwrap();

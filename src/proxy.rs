@@ -14,11 +14,20 @@
 //! The relay never resolves destination hostnames locally when an upstream
 //! is configured, which together with Chromium's `--host-resolver-rules`
 //! keeps every DNS lookup on the proxy side.
+//!
+//! The same port also speaks SOCKS5 (no auth) to the browser, which is what
+//! Firefox uses for non-HTTP traffic (`network.proxy.socks`).
+//!
+//! The upstream can be **hot-swapped** with [`Bridge::set_upstream`]: new
+//! connections use the new route immediately and every connection opened
+//! through the previous route is torn down, so nothing keeps flowing through
+//! the old exit. [`Upstream::Blocked`] is a kill switch: the relay stays up
+//! but refuses every request.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -46,18 +55,51 @@ pub struct BridgeStats {
     pub bytes_down: AtomicU64,
 }
 
+/// Where the relay sends traffic.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Upstream {
+    /// Straight to the destination (no proxy).
+    Direct,
+    /// Through an upstream proxy (credentials added by the relay).
+    Proxy(ProxyConfig),
+    /// Refuse everything (used while no safe route is available).
+    Blocked,
+}
+
+impl Upstream {
+    pub fn label(&self) -> String {
+        match self {
+            Upstream::Direct => "direct".into(),
+            Upstream::Proxy(p) => p.display_redacted(),
+            Upstream::Blocked => "blocked".into(),
+        }
+    }
+}
+
+impl From<Option<ProxyConfig>> for Upstream {
+    fn from(p: Option<ProxyConfig>) -> Self {
+        p.map(Upstream::Proxy).unwrap_or(Upstream::Direct)
+    }
+}
+
+struct Route {
+    upstream: RwLock<Upstream>,
+    /// Bumped on every swap; connections watching it close themselves.
+    generation: watch::Sender<u64>,
+}
+
 /// A running relay. Dropping it (or calling [`Bridge::stop`]) shuts it down
 /// and tears down every connection it carries.
 pub struct Bridge {
     addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     pub stats: Arc<BridgeStats>,
-    upstream_label: String,
+    route: Arc<Route>,
 }
 
 impl std::fmt::Debug for Bridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Bridge").field("addr", &self.addr).field("upstream", &self.upstream_label).finish()
+        f.debug_struct("Bridge").field("addr", &self.addr).field("upstream", &self.upstream_label()).finish()
     }
 }
 
@@ -69,9 +111,11 @@ impl Bridge {
         let addr = listener.local_addr()?;
         let (tx, rx) = watch::channel(false);
         let stats = Arc::new(BridgeStats::default());
-        let upstream_label = upstream.as_ref().map(|u| u.display_redacted()).unwrap_or_else(|| "direct".into());
-        let up = Arc::new(upstream);
-        log::info!("proxy relay listening on {addr} -> {upstream_label}");
+        let upstream: Upstream = upstream.into();
+        log::info!("proxy relay listening on {addr} -> {}", upstream.label());
+        let (gen_tx, gen_rx) = watch::channel(0u64);
+        let route = Arc::new(Route { upstream: RwLock::new(upstream), generation: gen_tx });
+        let shared = route.clone();
 
         let st = stats.clone();
         tokio::spawn(async move {
@@ -85,14 +129,18 @@ impl Bridge {
                                 continue;
                             }
                             let _ = sock.set_nodelay(true);
-                            let up = up.clone();
+                            // Snapshot the route: this connection lives and dies with it.
+                            let up = shared.upstream.read().unwrap().clone();
                             let st = st.clone();
                             let mut rx_conn = rx.clone();
+                            let mut rx_gen = gen_rx.clone();
+                            rx_gen.borrow_and_update();
                             st.connections.fetch_add(1, Ordering::Relaxed);
                             st.active.fetch_add(1, Ordering::Relaxed);
                             tokio::spawn(async move {
                                 tokio::select! {
                                     _ = rx_conn.changed() => {}
+                                    _ = rx_gen.changed() => {}
                                     r = handle_client(sock, up, st.clone()) => {
                                         if let Err(e) = r {
                                             st.failures.fetch_add(1, Ordering::Relaxed);
@@ -113,7 +161,19 @@ impl Bridge {
             log::info!("proxy relay {addr} stopped");
         });
 
-        Ok(Bridge { addr, shutdown: tx, stats, upstream_label })
+        Ok(Bridge { addr, shutdown: tx, stats, route })
+    }
+
+    /// Switch the route live. Existing connections are closed so no traffic
+    /// keeps using the previous exit.
+    pub fn set_upstream(&self, upstream: Upstream) {
+        log::info!("proxy relay {} -> {}", self.addr, upstream.label());
+        *self.route.upstream.write().unwrap() = upstream;
+        self.route.generation.send_modify(|g| *g += 1);
+    }
+
+    pub fn upstream(&self) -> Upstream {
+        self.route.upstream.read().unwrap().clone()
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -124,8 +184,8 @@ impl Bridge {
         self.addr.port()
     }
 
-    pub fn upstream_label(&self) -> &str {
-        &self.upstream_label
+    pub fn upstream_label(&self) -> String {
+        self.upstream().label()
     }
 
     pub fn stop(&self) {
@@ -234,7 +294,23 @@ fn split_absolute_http(url: &str) -> io::Result<(String, u16, String)> {
     Ok((host, port, path))
 }
 
-async fn handle_client(mut client: TcpStream, upstream: Arc<Option<ProxyConfig>>, stats: Arc<BridgeStats>) -> io::Result<()> {
+async fn handle_client(mut client: TcpStream, route: Upstream, stats: Arc<BridgeStats>) -> io::Result<()> {
+    // SOCKS5 greeting starts with 0x05; HTTP methods are ASCII letters.
+    let mut first = [0u8; 1];
+    let n = tokio::time::timeout(HEAD_TIMEOUT, client.peek(&mut first))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for the first byte"))??;
+    if n == 1 && first[0] == 0x05 {
+        return handle_socks5_client(client, route, &stats).await;
+    }
+    let upstream: Option<ProxyConfig> = match route {
+        Upstream::Direct => None,
+        Upstream::Proxy(p) => Some(p),
+        Upstream::Blocked => {
+            let _ = client.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            return Ok(());
+        }
+    };
     let (head, rest) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out reading request head"))??;
@@ -242,7 +318,7 @@ async fn handle_client(mut client: TcpStream, upstream: Arc<Option<ProxyConfig>>
 
     if req.method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_authority(&req.target, 443)?;
-        let mut remote = match tokio::time::timeout(CONNECT_TIMEOUT, open_tunnel(upstream.as_ref().as_ref(), &host, port)).await {
+        let mut remote = match tokio::time::timeout(CONNECT_TIMEOUT, open_tunnel(upstream.as_ref(), &host, port)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
@@ -259,8 +335,77 @@ async fn handle_client(mut client: TcpStream, upstream: Arc<Option<ProxyConfig>>
         }
         pipe(client, remote, &stats).await
     } else {
-        forward_plain_http(client, req, rest, upstream.as_ref().as_ref(), &stats).await
+        forward_plain_http(client, req, rest, upstream.as_ref(), &stats).await
     }
+}
+
+/// Browser-facing SOCKS5 (RFC 1928, no authentication, CONNECT only). The
+/// destination is passed on as a hostname whenever the browser sent one, so
+/// DNS still happens at the upstream proxy.
+async fn handle_socks5_client(mut client: TcpStream, route: Upstream, stats: &BridgeStats) -> io::Result<()> {
+    let mut hdr = [0u8; 2];
+    client.read_exact(&mut hdr).await?;
+    let mut methods = vec![0u8; hdr[1] as usize];
+    client.read_exact(&mut methods).await?;
+    if !methods.contains(&0x00) {
+        client.write_all(&[0x05, 0xff]).await?;
+        return Err(bad("SOCKS5 client offers no 'no authentication' method"));
+    }
+    client.write_all(&[0x05, 0x00]).await?;
+    let mut req = [0u8; 4];
+    client.read_exact(&mut req).await?;
+    let host = match req[3] {
+        0x01 => {
+            let mut a = [0u8; 4];
+            client.read_exact(&mut a).await?;
+            Ipv4Addr::from(a).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len).await?;
+            let mut name = vec![0u8; len[0] as usize];
+            client.read_exact(&mut name).await?;
+            String::from_utf8(name).map_err(|_| bad("SOCKS5 hostname is not UTF-8"))?
+        }
+        0x04 => {
+            let mut a = [0u8; 16];
+            client.read_exact(&mut a).await?;
+            std::net::Ipv6Addr::from(a).to_string()
+        }
+        _ => {
+            client.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+            return Err(bad("SOCKS5 address type not supported"));
+        }
+    };
+    let mut port = [0u8; 2];
+    client.read_exact(&mut port).await?;
+    let port = u16::from_be_bytes(port);
+    let reply = |code: u8| [0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+    if req[0] != 0x05 || req[1] != 0x01 {
+        client.write_all(&reply(0x07)).await?; // command not supported (no BIND / UDP)
+        return Err(bad("SOCKS5 command not supported"));
+    }
+    let upstream = match route {
+        Upstream::Direct => None,
+        Upstream::Proxy(p) => Some(p),
+        Upstream::Blocked => {
+            client.write_all(&reply(0x02)).await?; // connection not allowed by ruleset
+            return Ok(());
+        }
+    };
+    let remote = match tokio::time::timeout(CONNECT_TIMEOUT, open_tunnel(upstream.as_ref(), &host, port)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            client.write_all(&reply(0x05)).await?;
+            return Err(e);
+        }
+        Err(_) => {
+            client.write_all(&reply(0x04)).await?;
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("tunnel to {host}:{port} timed out")));
+        }
+    };
+    client.write_all(&reply(0x00)).await?;
+    pipe(client, remote, stats).await
 }
 
 const HOP_BY_HOP: [&str; 8] = [
@@ -718,6 +863,88 @@ pub mod fixtures {
         Ok(String::from_utf8_lossy(&resp[pos + 4..]).to_string())
     }
 
+    /// Speak SOCKS5 to the relay (as Firefox does), then GET inside the tunnel.
+    pub async fn socks5_via_relay(relay: SocketAddr, host: &str, port: u16) -> io::Result<String> {
+        let mut s = TcpStream::connect(relay).await?;
+        s.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut m = [0u8; 2];
+        s.read_exact(&mut m).await?;
+        if m != [0x05, 0x00] {
+            return Err(io::Error::other("relay refused SOCKS5 no-auth"));
+        }
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&port.to_be_bytes());
+        s.write_all(&req).await?;
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).await?;
+        if rep[1] != 0x00 {
+            return Err(io::Error::other(format!("SOCKS5 connect refused by relay (code {})", rep[1])));
+        }
+        s.write_all(format!("GET /socks HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await?;
+        body_of(&resp)
+    }
+
+    /// Hot-swap verification: one relay, upstream switched live between a
+    /// SOCKS5 proxy, an HTTP proxy, the kill switch and direct, while a
+    /// long-lived tunnel opened through the first route gets cut on the swap.
+    pub async fn verify_hot_swap() -> io::Result<Vec<String>> {
+        let mut report = Vec::new();
+        let origin = origin_server("mesaved-ok").await?;
+        let host = "swap.mesaved.test";
+        let seen_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let a = socks5_server("ua", "pa", seen_a.clone()).await?;
+        let b = http_proxy_server("ub", "pb", seen_b.clone()).await?;
+        let up_a = ProxyConfig::parse(&format!("socks5://ua:pa@127.0.0.1:{}", a.port()), ProxyKind::Socks5).map_err(io::Error::other)?;
+        let up_b = ProxyConfig::parse(&format!("127.0.0.1:{}:ub:pb", b.port()), ProxyKind::Http).map_err(io::Error::other)?;
+
+        let relay = Bridge::start(Some(up_a)).await?;
+        let addr = relay.addr();
+        expect(&connect_via_relay(addr, host, origin.port()).await?, "mesaved-ok", "route A")?;
+        expect(&socks5_via_relay(addr, host, origin.port()).await?, "mesaved-ok", "route A via SOCKS5 front end")?;
+        if seen_a.lock().unwrap().len() != 2 || !seen_b.lock().unwrap().is_empty() {
+            return Err(io::Error::other("traffic did not use upstream A"));
+        }
+        report.push(format!("relay {addr}: HTTP CONNECT and SOCKS5 front ends both reach upstream A (SOCKS5 + auth)"));
+
+        // Keep a tunnel open through A, then swap to B: it must be closed.
+        let mut held = TcpStream::connect(addr).await?;
+        held.write_all(format!("CONNECT {host}:{} HTTP/1.1\r\n\r\n", origin.port()).as_bytes()).await?;
+        let (head, _) = read_head(&mut held).await?;
+        if !head.starts_with(b"HTTP/1.1 200") {
+            return Err(io::Error::other("could not open the long-lived tunnel"));
+        }
+        relay.set_upstream(Upstream::Proxy(up_b));
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_secs(3), held.read(&mut byte)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            _ => return Err(io::Error::other("a tunnel through the old upstream survived the swap")),
+        }
+        expect(&connect_via_relay(addr, host, origin.port()).await?, "mesaved-ok", "route B")?;
+        if seen_a.lock().unwrap().len() != 3 || seen_b.lock().unwrap().as_slice() != [format!("CONNECT {host}")] {
+            return Err(io::Error::other("traffic did not move to upstream B after the swap"));
+        }
+        report.push("hot swap A -> B on the same port: old tunnel cut, new traffic via upstream B (HTTP + Basic auth)".into());
+
+        relay.set_upstream(Upstream::Blocked);
+        if connect_via_relay(addr, host, origin.port()).await.is_ok() || socks5_via_relay(addr, host, origin.port()).await.is_ok() {
+            return Err(io::Error::other("kill switch let a connection through"));
+        }
+        if seen_b.lock().unwrap().len() != 1 {
+            return Err(io::Error::other("kill switch still contacted the upstream"));
+        }
+        report.push("kill switch: relay refuses HTTP and SOCKS5 requests, nothing reaches any upstream".into());
+
+        relay.set_upstream(Upstream::Direct);
+        expect(&connect_via_relay(addr, "127.0.0.1", origin.port()).await?, "mesaved-ok", "direct after swap")?;
+        report.push("swap to direct: same port keeps serving".into());
+        relay.stop();
+        Ok(report)
+    }
+
     /// Full relay verification used by unit tests and `--self-test`:
     /// direct, SOCKS5-with-auth and HTTP-with-auth upstreams, both plain HTTP
     /// and CONNECT. Returns a list of human-readable check results.
@@ -820,6 +1047,26 @@ mod tests {
     async fn relay_end_to_end_all_upstreams() {
         let report = fixtures::verify_relay_end_to_end().await.unwrap();
         assert_eq!(report.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn upstream_can_be_hot_swapped_and_blocked() {
+        let report = fixtures::verify_hot_swap().await.unwrap();
+        assert_eq!(report.len(), 4, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn socks5_front_end_rejects_bind_and_udp() {
+        let b = Bridge::start(None).await.unwrap();
+        let mut s = TcpStream::connect(b.addr()).await.unwrap();
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut m = [0u8; 2];
+        s.read_exact(&mut m).await.unwrap();
+        // UDP ASSOCIATE (0x03) to 1.2.3.4:53 must be refused: no UDP path may bypass the proxy.
+        s.write_all(&[0x05, 0x03, 0x00, 0x01, 1, 2, 3, 4, 0, 53]).await.unwrap();
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).await.unwrap();
+        assert_eq!(rep[1], 0x07);
     }
 
     #[test]

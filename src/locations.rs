@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::config::{now_unix, AppConfig, GeoInfo, Location, PoolProxy, Profile, ProxyConfig};
+use crate::config::{now_unix, GeoInfo, Location, PoolProxy, ProxyConfig};
 use crate::geoip::{self, Route};
 
 /// Host used to time a tunnel through a proxy (any always-on HTTPS endpoint).
@@ -83,19 +83,23 @@ fn rank(p: &PoolProxy) -> (bool, u32) {
     (risky, p.latency_ms.unwrap_or(u32::MAX))
 }
 
-/// Proxies to try, best first, for the profile's location choice.
-pub fn candidates(cfg: &AppConfig, profile: &Profile) -> Result<Vec<Candidate>, String> {
-    match &profile.location {
+/// Proxies to try, best first, for a location choice. `custom` is the
+/// profile's own proxy, used for [`Location::Custom`] (`None` = direct).
+pub fn candidates(pool: &[PoolProxy], location: &Location, custom: Option<ProxyConfig>) -> Result<Vec<Candidate>, String> {
+    match location {
         Location::Custom => {
-            let proxy = profile.proxy().map_err(|e| format!("Invalid proxy: {e}"))?;
-            let label = proxy.as_ref().map(|p| p.display_redacted()).unwrap_or_else(|| "direct (no proxy)".into());
-            Ok(vec![Candidate { label, proxy, expected_country: None }])
+            let label = custom.as_ref().map(|p| p.display_redacted()).unwrap_or_else(|| "direct (no proxy)".into());
+            Ok(vec![Candidate { label, proxy: custom, expected_country: None }])
+        }
+        Location::Proxy(id) => {
+            let p = pool.iter().find(|p| &p.id == id).ok_or("The selected proxy is no longer in the location pool.")?;
+            Ok(vec![to_candidate(p).ok_or("The selected proxy is invalid.")?])
         }
         Location::Recommended => {
-            let mut healthy: Vec<&PoolProxy> = cfg.proxy_pool.iter().filter(|p| p.is_healthy()).collect();
+            let mut healthy: Vec<&PoolProxy> = pool.iter().filter(|p| p.is_healthy()).collect();
             healthy.sort_by_key(|p| rank(p));
             // Never-checked proxies are still worth a try after the known-good ones.
-            let unchecked = cfg.proxy_pool.iter().filter(|p| p.enabled && p.last_checked.is_none());
+            let unchecked = pool.iter().filter(|p| p.enabled && p.last_checked.is_none());
             let list: Vec<Candidate> = healthy.into_iter().chain(unchecked).filter_map(to_candidate).collect();
             if list.is_empty() {
                 return Err("No working proxy in the location pool. Add proxies on the Locations page and run “Check all”.".into());
@@ -103,8 +107,7 @@ pub fn candidates(cfg: &AppConfig, profile: &Profile) -> Result<Vec<Candidate>, 
             Ok(list)
         }
         Location::Country(code) => {
-            let mut matching: Vec<&PoolProxy> = cfg
-                .proxy_pool
+            let mut matching: Vec<&PoolProxy> = pool
                 .iter()
                 .filter(|p| p.is_healthy() && p.last_geo.as_ref().is_some_and(|g| g.country_code.eq_ignore_ascii_case(code)))
                 .collect();
@@ -131,11 +134,12 @@ fn to_candidate(p: &PoolProxy) -> Option<Candidate> {
 }
 
 /// Short text for the profile list / header: "Recommended", "Türkiye", "Custom proxy".
-pub fn describe(cfg: &AppConfig, loc: &Location) -> String {
+pub fn describe(pool: &[PoolProxy], loc: &Location) -> String {
     match loc {
         Location::Custom => "Custom proxy".into(),
         Location::Recommended => "Recommended".into(),
-        Location::Country(code) => countries(&cfg.proxy_pool)
+        Location::Proxy(id) => pool.iter().find(|p| &p.id == id).map(PoolProxy::display).unwrap_or_else(|| "Removed proxy".into()),
+        Location::Country(code) => countries(pool)
             .into_iter()
             .find(|c| c.code.eq_ignore_ascii_case(code))
             .map(|c| c.name)
@@ -224,10 +228,6 @@ mod tests {
         p
     }
 
-    fn cfg_with(pool: Vec<PoolProxy>) -> AppConfig {
-        AppConfig { proxy_pool: pool, ..Default::default() }
-    }
-
     #[test]
     fn groups_healthy_proxies_by_country() {
         let mut dead = pooled("10.0.0.9:1", Some(geo("JP", "Japan", None)), Some(5));
@@ -253,9 +253,7 @@ mod tests {
             pooled("10.0.0.3:3", Some(geo("TR", "Türkiye", Some(false))), Some(90)),
             pooled("10.0.0.4:4", Some(geo("DE", "Germany", Some(false))), Some(10)),
         ];
-        let cfg = cfg_with(pool);
-        let profile = Profile { location: Location::Country("tr".into()), ..Default::default() };
-        let c = candidates(&cfg, &profile).unwrap();
+        let c = candidates(&pool, &Location::Country("tr".into()), None).unwrap();
         let ports: Vec<u16> = c.iter().map(|c| c.proxy.as_ref().unwrap().port).collect();
         assert_eq!(ports, [3, 2, 1]);
         assert!(c.iter().all(|c| c.expected_country.as_deref() == Some("TR")));
@@ -269,19 +267,21 @@ mod tests {
             pooled("10.0.0.2:2", Some(geo("DE", "Germany", Some(false))), Some(50)),
             pooled("10.0.0.3:3", None, None),
         ];
-        let cfg = cfg_with(pool);
-        let profile = Profile { location: Location::Recommended, ..Default::default() };
-        let ports: Vec<u16> = candidates(&cfg, &profile).unwrap().iter().map(|c| c.proxy.as_ref().unwrap().port).collect();
+        let ports: Vec<u16> = candidates(&pool, &Location::Recommended, None).unwrap().iter().map(|c| c.proxy.as_ref().unwrap().port).collect();
         assert_eq!(ports, [2, 1, 3]);
+        // A specific pool proxy can be pinned too.
+        let pinned = candidates(&pool, &Location::Proxy(pool[0].id.clone()), None).unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].proxy.as_ref().unwrap().port, 1);
+        assert!(candidates(&pool, &Location::Proxy("gone".into()), None).is_err());
     }
 
     #[test]
     fn empty_pool_and_unknown_country_are_errors() {
-        let cfg = cfg_with(Vec::new());
-        assert!(candidates(&cfg, &Profile { location: Location::Recommended, ..Default::default() }).is_err());
-        assert!(candidates(&cfg, &Profile { location: Location::Country("AR".into()), ..Default::default() }).is_err());
+        assert!(candidates(&[], &Location::Recommended, None).is_err());
+        assert!(candidates(&[], &Location::Country("AR".into()), None).is_err());
         // Custom with no proxy = one direct candidate.
-        let c = candidates(&cfg, &Profile::default()).unwrap();
+        let c = candidates(&[], &Location::Custom, None).unwrap();
         assert!(c.len() == 1 && c[0].proxy.is_none());
     }
 

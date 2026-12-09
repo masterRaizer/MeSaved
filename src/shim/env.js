@@ -1,28 +1,13 @@
-// MeSaved environment helper — MAIN-world content script (document_start).
+// MeSaved environment shim (shared by the Chromium helper extension and the
+// Gecko toolbar extension). One self-contained function with no free
+// variables, so it can be serialised into Web Worker bootstraps.
 //
-// Aligns the page-visible environment with the proxy region chosen for this
-// profile so localized storefronts render exactly as they would for a local
-// visitor:
-//   * timezone: Intl.DateTimeFormat defaults, Date local-time getters/setters,
-//     Date#getTimezoneOffset, Date#toString family, Date.parse / new Date(...)
-//     for local-time inputs and Temporal.Now (when available);
-//   * language: navigator.language / navigator.languages (only if they differ);
-//   * geolocation: navigator.geolocation returns the region's coordinates;
-//   * workers: Worker / SharedWorker scripts are started through a tiny Blob
-//     bootstrap that applies this same shim first, so background threads see
-//     the same timezone and languages as the page (Chromium on Windows ignores
-//     the TZ variable, so without this workers would report the host zone).
+//   CFG  = { timezone, locale, languages, geolocation, workers }
+//   BOOT = null on pages, { url, module, alive } inside a bootstrapped worker
 //
-// The configuration below is injected by MeSaved when the profile launches.
-(() => {
-  "use strict";
-  const CFG = /*__MESAVED_CONFIG__*/ null;
-  if (!CFG) return;
-
-// The complete shim is one self-contained function (no free variables) so it
-// can be serialised into worker bootstraps. BOOT is null on pages and
-// `{ url, module }` inside a bootstrapped worker (url = the real script URL).
-const mesavedEnv = function mesavedEnv(CFG, BOOT) {
+// Returns { update(cfg) } so a host can re-point the already-installed shim
+// at a new region without reloading the page (used for live proxy switching).
+function mesavedEnv(CFG, BOOT) {
   "use strict";
   if (globalThis.__mesavedEnvApplied) return;
   const SHIM_SOURCE = Function.prototype.toString.call(mesavedEnv);
@@ -682,7 +667,4 @@ const mesavedEnv = function mesavedEnv(CFG, BOOT) {
       }
     }
   }
-};
-
-  mesavedEnv(CFG, null);
-})();
+}

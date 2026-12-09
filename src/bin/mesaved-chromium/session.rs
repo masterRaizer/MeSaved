@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::browser::{self, BrowserInstall, LaunchSpec};
-use crate::config::{GeoInfo, Profile, RegionSettings};
-use crate::geoip::{self, Route};
+use mesaved::config::{GeoInfo, Profile, RegionSettings};
+use mesaved::geoip::{self, Route};
 use crate::helper_ext::{self, HelperConfig};
-use crate::locations::Candidate;
-use crate::proxy::{Bridge, BridgeStats};
+use mesaved::locations::Candidate;
+use mesaved::proxy::{Bridge, BridgeStats};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase {
@@ -63,7 +63,7 @@ impl SessionState {
 
 pub struct LaunchRequest {
     pub profile: Profile,
-    /// Proxies to try in order (from [`crate::locations::candidates`]).
+    /// Proxies to try in order (from [`mesaved::locations::candidates`]).
     pub candidates: Vec<Candidate>,
     pub browser: BrowserInstall,
     /// Library extensions enabled for the profile (helper is added automatically).

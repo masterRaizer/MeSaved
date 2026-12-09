@@ -10,53 +10,32 @@
 mod browser;
 #[cfg(test)]
 mod e2e;
-mod config;
 mod extensions;
-mod geoip;
 mod helper_ext;
-mod icon;
-mod locale;
-mod locations;
-mod logging;
-mod proxy;
-mod secret;
 mod selftest;
 mod session;
 mod ui;
 
-/// Install the `ring` rustls crypto provider once (used by reqwest and the
-/// relay's TLS connections to HTTPS proxies).
-pub fn install_crypto_provider() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        // `ring` builds with plain cc on MSVC and MinGW (aws-lc-rs would need
-        // CMake/NASM); it is deprecated only for lacking post-quantum key exchange.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
+use mesaved::{config, install_crypto_provider, locations, logging};
 
 fn print_help() {
     println!(
-        "MeSaved {}\n\nUSAGE:\n  MeSaved.exe              start the desktop application\n  MeSaved.exe --self-test  verify icon, helper extension and proxy relay, then exit (0 = pass)\n  MeSaved.exe --launch \"<profile>\"  launch one profile without the GUI and wait for it to close\n  MeSaved.exe --version    print the version\n\nData directory: next to MeSaved.exe when writable, else %LOCALAPPDATA%\\MeSaved (override with MESAVED_HOME).",
+        "MeSaved (Chromium edition) {}\n\nUSAGE:\n  MeSaved-Chromium.exe              start the desktop application\n  MeSaved-Chromium.exe --self-test  verify icon, helper extension and proxy relay, then exit (0 = pass)\n  MeSaved-Chromium.exe --launch \"<profile>\"  launch one profile without the GUI and wait for it to close\n  MeSaved-Chromium.exe --version    print the version\n\nData directory: next to MeSaved-Chromium.exe when writable, else %LOCALAPPDATA%\\MeSaved (override with MESAVED_HOME).",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-/// `MeSaved.exe --launch "<profile name or id>"`: start one profile without
+/// `MeSaved-Chromium.exe --launch "<profile name or id>"`: start one profile without
 /// the GUI (desktop shortcuts, scripted QA runs) and wait until the browser
 /// closes. Exit code 0 when the session ran, 1 when it failed.
 fn cli_launch(target: Option<&str>) -> i32 {
-    #[cfg(windows)]
-    unsafe {
-        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
-    }
+    mesaved::attach_parent_console();
     let Some(target) = target.filter(|t| !t.starts_with("--")) else {
-        eprintln!("usage: MeSaved.exe --launch \"<profile name or id>\"");
+        eprintln!("usage: MeSaved-Chromium.exe --launch \"<profile name or id>\"");
         return 2;
     };
     let _ = config::ensure_dirs();
-    logging::init();
+    logging::init(&config::log_path());
     let cfg = config::AppConfig::load();
     let Some(profile) = cfg.profiles.iter().find(|p| p.id == target || p.name.eq_ignore_ascii_case(target)).cloned() else {
         eprintln!("no profile named {target:?}; available: {}", cfg.profiles.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", "));
@@ -73,14 +52,14 @@ fn cli_launch(target: Option<&str>) -> i32 {
         return 2;
     };
     let extension_dirs = profile.extensions.iter().filter_map(|id| cfg.extension(id).map(|e| e.path.clone())).collect();
-    let candidates = match locations::candidates(&cfg, &profile) {
+    let candidates = match profile.proxy().map_err(|e| format!("Invalid proxy: {e}")).and_then(|own| locations::candidates(&cfg.proxy_pool, &profile.location, own)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{e}");
             return 2;
         }
     };
-    println!("[{}] location: {} ({} candidate proxy(s))", profile.name, locations::describe(&cfg, &profile.location), candidates.len());
+    println!("[{}] location: {} ({} candidate proxy(s))", profile.name, locations::describe(&cfg.proxy_pool, &profile.location), candidates.len());
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -137,18 +116,12 @@ fn main() {
         std::process::exit(selftest::run());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
-        }
+        mesaved::attach_parent_console();
         println!("MeSaved {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "/?") {
-        #[cfg(windows)]
-        unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
-        }
+        mesaved::attach_parent_console();
         print_help();
         return;
     }
@@ -162,7 +135,7 @@ fn main() {
     if let Err(e) = config::ensure_dirs() {
         eprintln!("cannot create data directories in {}: {e}", config::home_dir().display());
     }
-    logging::init();
+    logging::init(&config::log_path());
     log::info!("MeSaved {} starting (data: {})", env!("CARGO_PKG_VERSION"), config::home_dir().display());
 
     let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("mesaved-io").enable_all().build() {

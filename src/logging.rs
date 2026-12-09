@@ -66,9 +66,9 @@ impl Log for Logger {
     }
 }
 
-/// Install the logger (idempotent). Log file: `data/mesaved.log`.
-pub fn init() {
-    let path = crate::config::log_path();
+/// Install the logger (idempotent), appending to `path`.
+pub fn init(path: &std::path::Path) {
+    let path = path.to_path_buf();
     if let Some(p) = path.parent() {
         let _ = fs::create_dir_all(p);
     }

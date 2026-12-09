@@ -627,6 +627,8 @@ pub enum Location {
     Recommended,
     /// Fastest working pool proxy whose exit is in this ISO country code.
     Country(String),
+    /// One specific pool proxy (by id).
+    Proxy(String),
 }
 
 /// One proxy in the shared location pool.

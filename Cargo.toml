@@ -3,14 +3,19 @@ name = "mesaved"
 version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
-description = "MeSaved - isolated Localization & Geo-QA Chromium browser manager for Windows 11"
+description = "MeSaved - isolated Localization & Geo-QA browser manager for Windows 11 (Chromium and Gecko editions)"
 license = "MIT"
 build = "build.rs"
 publish = false
 
-[[bin]]
+[lib]
 name = "mesaved"
-path = "src/main.rs"
+path = "src/lib.rs"
+
+# Variant 1: egui manager + isolated Chromium profiles  ->  dist/MeSaved-Chromium.exe
+[[bin]]
+name = "mesaved-chromium"
+path = "src/bin/mesaved-chromium/main.rs"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu", "x11", "wayland"] }
